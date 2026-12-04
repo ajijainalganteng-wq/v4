@@ -11,7 +11,7 @@
 set -euo pipefail
 
 # ---------- Konfigurasi (bisa di-override lewat environment) ----------
-SSH_TARGET="${SSH_TARGET:-127.0.0.1:2222}"   # tujuan akhir tunnel (host:port)
+SSH_TARGET="${SSH_TARGET:-127.0.0.1:22}"   # tujuan akhir tunnel (host:port)
 DNSTT_PORT="${DNSTT_PORT:-5300}"           # port lokal dnstt-server
 GO_VER="${GO_VER:-1.22.6}"
 SKIP_SELFTEST="${SKIP_SELFTEST:-0}"        # 1 = lewati tes end-to-end
