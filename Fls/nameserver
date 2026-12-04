@@ -1,108 +1,179 @@
 #!/bin/bash
 set -euo pipefail
 
+# ==========================================================
+# RIPZZ STORE - SLOWDNS INSTALLER
+# DNS MANUAL
+# DNSTT SERVER + CLIENT
+# UPSTREAM SSH PORT 22
+# ==========================================================
+
 REPOS="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
 
 # ==========================================================
-# INSTALL PACKAGE YANG DIBUTUHKAN
+# WARNA
 # ==========================================================
 
-export DEBIAN_FRONTEND=noninteractive
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
 
-apt-get update -y
+info() {
+    echo -e "${YELLOW}[INFO]${NC} $1"
+}
 
-apt-get install -y \
-    curl \
-    wget \
-    jq \
-    ca-certificates \
-    systemd
+success() {
+    echo -e "${GREEN}[OK]${NC} $1"
+}
 
-# ==========================================================
-# CLOUDFLARE DNS
-# ==========================================================
+error() {
+    echo -e "${RED}[GAGAL]${NC} $1"
+}
 
-ns_domain_cloudflare() {
-
-    DOMAIN="satsetvpn.web.id"
-
-    DOMAIN_PATH=$(cat /etc/xray/domain)
-
-    # INPUT MANUAL DOMAIN NS
-    echo
-    echo "======================================"
-    echo "       RIPZZ STORE SLOWDNS"
-    echo "======================================"
-    echo
-
-    while true; do
-        read -rp "Masukkan Domain NS: " NS_DOMAIN
-
-        NS_DOMAIN="${NS_DOMAIN,,}"
-        NS_DOMAIN="${NS_DOMAIN%.}"
-
-        if [[ ! "$NS_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
-            echo "Domain NS tidak valid."
-            continue
-        fi
-
-        break
-    done
-
-    CF_ID="ajijainalganteng@gmail.com"
-    CF_KEY="507d5909dab363357fd089c9ff021e51"
-
-    IP=$(cat /usr/bin/ipsave)
-
-    echo "Updating DNS NS for ${NS_DOMAIN}..."
-
-    ZONE=$(
-        curl -sLX GET "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
-        -H "X-Auth-Email: ${CF_ID}" \
-        -H "X-Auth-Key: ${CF_KEY}" \
-        -H "Content-Type: application/json" | jq -r .result[0].id
-    )
-
-    if [[ -z "$ZONE" || "$ZONE" == "null" ]]; then
-        echo "Gagal mendapatkan Cloudflare Zone ID."
-        exit 1
-    fi
-
-    RECORD=$(
-        curl -sLX GET "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?name=${NS_DOMAIN}" \
-        -H "X-Auth-Email: ${CF_ID}" \
-        -H "X-Auth-Key: ${CF_KEY}" \
-        -H "Content-Type: application/json" | jq -r .result[0].id
-    )
-
-    if [[ "${#RECORD}" -le 10 ]]; then
-
-        RECORD=$(
-            curl -sLX POST "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-            -H "X-Auth-Email: ${CF_ID}" \
-            -H "X-Auth-Key: ${CF_KEY}" \
-            -H "Content-Type: application/json" \
-            --data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}' | jq -r .result.id
-        )
-
-    fi
-
-    RESULT=$(
-        curl -sLX PUT "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${RECORD}" \
-        -H "X-Auth-Email: ${CF_ID}" \
-        -H "X-Auth-Key: ${CF_KEY}" \
-        -H "Content-Type: application/json" \
-        --data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}'
-    )
-
-    echo "$NS_DOMAIN" >/etc/xray/dns
+die() {
+    error "$1"
+    exit 1
 }
 
 # ==========================================================
-# INSTALL DNSTT
+# ROOT CHECK
+# ==========================================================
+
+if [[ "$EUID" -ne 0 ]]; then
+    die "Silakan jalankan script menggunakan user root."
+fi
+
+# ==========================================================
+# PEMERIKSAAN SISTEM
+# ==========================================================
+
+if [[ ! -f /etc/os-release ]]; then
+    die "Sistem operasi tidak dapat dikenali."
+fi
+
+source /etc/os-release
+
+case "$ID" in
+    ubuntu|debian)
+        info "Sistem operasi: $PRETTY_NAME"
+        ;;
+    *)
+        die "Installer hanya mendukung Ubuntu dan Debian."
+        ;;
+esac
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    die "Systemd tidak ditemukan."
+fi
+
+if [[ ! -d /run/systemd/system ]]; then
+    die "Systemd belum berjalan."
+fi
+
+# ==========================================================
+# INPUT DOMAIN NS MANUAL
+# ==========================================================
+
+ns_domain_manual() {
+
+    clear
+
+    echo "=================================================="
+    echo "             INSTALL SLOWDNS"
+    echo "=================================================="
+    echo
+    echo "Masukkan domain zona SlowDNS secara manual."
+    echo
+    echo "Contoh:"
+    echo "t.satsetvpn.web.id"
+    echo
+    echo "Domain harus sudah disiapkan pada DNS provider."
+    echo
+
+    read -rp "Masukkan Domain NS SlowDNS: " NS_DOMAIN
+
+    NS_DOMAIN="${NS_DOMAIN,,}"
+    NS_DOMAIN="${NS_DOMAIN%.}"
+
+    if [[ -z "$NS_DOMAIN" ]]; then
+        die "Domain NS tidak boleh kosong."
+    fi
+
+    if [[ ${#NS_DOMAIN} -gt 253 ]]; then
+        die "Domain NS terlalu panjang."
+    fi
+
+    if [[ ! "$NS_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+        die "Format domain NS tidak valid."
+    fi
+
+    # Mempertahankan kompatibilitas dengan sistem lama.
+    mkdir -p /etc/xray
+    echo "$NS_DOMAIN" > /etc/xray/dns
+
+    success "Domain SlowDNS: $NS_DOMAIN"
+}
+
+# ==========================================================
+# DETEKSI IP VPS
+# ==========================================================
+
+get_public_ip() {
+
+    info "Mendeteksi IP publik VPS..."
+
+    PUBLIC_IP="$(curl -4 -fsS --connect-timeout 10 \
+        https://api.ipify.org || true)"
+
+    if [[ -z "$PUBLIC_IP" ]]; then
+        die "Gagal mendeteksi IP publik VPS."
+    fi
+
+    if [[ ! "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        die "IP publik VPS tidak valid."
+    fi
+
+    success "IP VPS: $PUBLIC_IP"
+}
+
+# ==========================================================
+# INSTALL PAKET YANG DIBUTUHKAN
+# ==========================================================
+
+install_dependencies() {
+
+    info "Memperbarui daftar paket..."
+
+    export DEBIAN_FRONTEND=noninteractive
+
+    apt-get update
+
+    info "Menginstal paket kebutuhan SlowDNS..."
+
+    apt-get install -y \
+        wget \
+        curl \
+        ca-certificates \
+        dnsutils \
+        iproute2 \
+        iptables \
+        net-tools \
+        netcat-openbsd \
+        file \
+        procps \
+        openssl
+
+    success "Semua paket kebutuhan berhasil dipasang."
+}
+
+# ==========================================================
+# SETUP DNSTT
 # ==========================================================
 
 setup_dnstt() {
+
+    info "Memulai instalasi DNSTT..."
 
     cd
 
@@ -110,33 +181,320 @@ setup_dnstt() {
 
     cd /etc/slowdns
 
-    wget -O dnstt-server "${REPOS}Fls/dnstt-server" >/dev/null 2>&1
+    # ==============================================
+    # DOWNLOAD DNSTT SERVER
+    # ==============================================
 
-    chmod +x dnstt-server >/dev/null 2>&1
+    info "Mengunduh dnstt-server..."
 
-    wget -O dnstt-client "${REPOS}Fls/dnstt-client" >/dev/null 2>&1
+    wget -O dnstt-server \
+        "${REPOS}Fls/dnstt-server" >/dev/null 2>&1 ||
+        die "Download dnstt-server gagal."
 
-    chmod +x dnstt-client >/dev/null 2>&1
+    [[ -s dnstt-server ]] ||
+        die "File dnstt-server kosong."
 
-    ./dnstt-server -gen-key \
-        -privkey-file server.key \
-        -pubkey-file server.pub
+    chmod +x dnstt-server
 
-    chmod +x *
+    # ==============================================
+    # DOWNLOAD DNSTT CLIENT
+    # ==============================================
 
-    wget -O /etc/systemd/system/client.service "${REPOS}Fls/client" >/dev/null 2>&1
+    info "Mengunduh dnstt-client..."
 
-    wget -O /etc/systemd/system/server.service "${REPOS}Fls/server" >/dev/null 2>&1
+    wget -O dnstt-client \
+        "${REPOS}Fls/dnstt-client" >/dev/null 2>&1 ||
+        die "Download dnstt-client gagal."
 
-    sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/client.service
+    [[ -s dnstt-client ]] ||
+        die "File dnstt-client kosong."
 
-    sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/server.service
+    chmod +x dnstt-client
+
+    # ==============================================
+    # VALIDASI BINARY
+    # ==============================================
+
+    if ! file dnstt-server | grep -q "ELF"; then
+        die "dnstt-server bukan binary Linux yang valid."
+    fi
+
+    if ! file dnstt-client | grep -q "ELF"; then
+        die "dnstt-client bukan binary Linux yang valid."
+    fi
+
+    success "Binary DNSTT berhasil diunduh."
+
+    # ==============================================
+    # GENERATE KEYPAIR
+    # ==============================================
+
+    info "Memeriksa SSH key DNSTT..."
+
+    if [[ ! -s server.key || ! -s server.pub ]]; then
+
+        rm -f server.key.tmp server.pub.tmp
+
+        ./dnstt-server \
+            -gen-key \
+            -privkey-file server.key.tmp \
+            -pubkey-file server.pub.tmp
+
+        [[ -s server.key.tmp ]] ||
+            die "Gagal membuat server.key."
+
+        [[ -s server.pub.tmp ]] ||
+            die "Gagal membuat server.pub."
+
+        mv server.key.tmp server.key
+        mv server.pub.tmp server.pub
+
+        success "Keypair DNSTT berhasil dibuat."
+
+    else
+
+        success "Keypair lama ditemukan, tidak dibuat ulang."
+
+    fi
+
+    chmod 600 server.key
+    chmod 644 server.pub
+
+    # ==============================================
+    # DOWNLOAD CLIENT SERVICE
+    # ==============================================
+
+    info "Mengunduh client.service..."
+
+    wget -O /etc/systemd/system/client.service \
+        "${REPOS}Fls/client" >/dev/null 2>&1 ||
+        die "Download client.service gagal."
+
+    [[ -s /etc/systemd/system/client.service ]] ||
+        die "client.service kosong."
+
+    # ==============================================
+    # DOWNLOAD SERVER SERVICE
+    # ==============================================
+
+    info "Mengunduh server.service..."
+
+    wget -O /etc/systemd/system/server.service \
+        "${REPOS}Fls/server" >/dev/null 2>&1 ||
+        die "Download server.service gagal."
+
+    [[ -s /etc/systemd/system/server.service ]] ||
+        die "server.service kosong."
+
+    success "File service berhasil diunduh."
+
+    # ==============================================
+    # VALIDASI DOMAIN PLACEHOLDER
+    # ==============================================
+
+    if ! grep -q "xxxx" /etc/systemd/system/client.service; then
+        die "Placeholder xxxx tidak ditemukan di client.service."
+    fi
+
+    if ! grep -q "xxxx" /etc/systemd/system/server.service; then
+        die "Placeholder xxxx tidak ditemukan di server.service."
+    fi
+
+    # ==============================================
+    # GANTI DOMAIN NS MANUAL
+    # ==============================================
+
+    info "Menyinkronkan domain SlowDNS..."
+
+    sed -i "s/xxxx/${NS_DOMAIN}/g" \
+        /etc/systemd/system/client.service
+
+    sed -i "s/xxxx/${NS_DOMAIN}/g" \
+        /etc/systemd/system/server.service
+
+    # ==============================================
+    # SINKRONISASI UPSTREAM SSH PORT 22
+    # ==============================================
+
+    info "Menyinkronkan upstream SSH port 22..."
+
+    sed -i 's|127\.0\.0\.1:443|127.0.0.1:22|g' \
+        /etc/systemd/system/server.service
+
+    if ! grep -qF '127.0.0.1:22' \
+        /etc/systemd/system/server.service; then
+        die "Upstream SSH port 22 tidak ditemukan pada server.service."
+    fi
+
+    # ==============================================
+    # SINKRONISASI IP CLIENT
+    # ==============================================
+
+    info "Menyinkronkan IP server pada client.service..."
+
+    if grep -Eq -- '-udp[[:space:]]+[^[:space:]]+:53' \
+        /etc/systemd/system/client.service; then
+
+        sed -E -i \
+            "s|(-udp[[:space:]]+)[^[:space:]]+:53|\\1${PUBLIC_IP}:53|g" \
+            /etc/systemd/system/client.service
+
+    else
+
+        die "Endpoint UDP port 53 tidak ditemukan pada client.service."
+
+    fi
+
+    # ==============================================
+    # VALIDASI HASIL SINKRONISASI
+    # ==============================================
+
+    if grep -q "xxxx" /etc/systemd/system/server.service; then
+        die "Domain server.service belum tersinkron."
+    fi
+
+    if grep -q "xxxx" /etc/systemd/system/client.service; then
+        die "Domain client.service belum tersinkron."
+    fi
+
+    if grep -q "174.138.21.128" \
+        /etc/systemd/system/client.service; then
+        die "IP lama masih ditemukan pada client.service."
+    fi
+
+    chmod 644 \
+        /etc/systemd/system/server.service \
+        /etc/systemd/system/client.service
+
+    success "Domain dan konfigurasi service berhasil disinkronkan."
 }
 
 # ==========================================================
-# RUN INSTALLATION
+# VALIDASI KONFIGURASI SYSTEMD
 # ==========================================================
 
-ns_domain_cloudflare
+check_service() {
+
+    info "Memeriksa konfigurasi systemd..."
+
+    systemd-analyze verify \
+        /etc/systemd/system/server.service \
+        /etc/systemd/system/client.service ||
+        die "Konfigurasi systemd tidak valid."
+
+    success "Konfigurasi systemd valid."
+}
+
+# ==========================================================
+# AKTIVASI SLOWDNS
+# ==========================================================
+
+start_slowdns() {
+
+    info "Memuat ulang systemd..."
+
+    systemctl daemon-reload
+
+    info "Mengaktifkan service SlowDNS..."
+
+    systemctl enable server.service client.service
+
+    info "Menjalankan SlowDNS Server..."
+
+    systemctl restart server.service
+
+    sleep 3
+
+    if ! systemctl is-active --quiet server.service; then
+        journalctl -u server.service -n 30 --no-pager
+        die "SlowDNS Server gagal dijalankan."
+    fi
+
+    success "SlowDNS Server aktif."
+
+    info "Menjalankan SlowDNS Client..."
+
+    systemctl restart client.service
+
+    sleep 3
+
+    if ! systemctl is-active --quiet client.service; then
+        journalctl -u client.service -n 30 --no-pager
+        die "SlowDNS Client gagal dijalankan."
+    fi
+
+    success "SlowDNS Client aktif."
+}
+
+# ==========================================================
+# FINAL CHECK
+# ==========================================================
+
+final_check() {
+
+    echo
+    echo "=================================================="
+    echo "          PEMERIKSAAN SLOWDNS"
+    echo "=================================================="
+
+    echo
+    info "Status Server:"
+    systemctl is-active server.service || true
+
+    echo
+    info "Status Client:"
+    systemctl is-active client.service || true
+
+    echo
+    info "Port UDP:"
+    ss -lunp | grep -E ':(53|5300)\b' || true
+
+    echo
+    info "Port TCP:"
+    ss -lntp | grep -E ':(22|88)\b' || true
+
+    echo
+    info "DNS Domain:"
+    dig +time=3 +tries=1 NS "$NS_DOMAIN" || true
+
+    echo
+    echo "=================================================="
+    echo "             DETAIL SLOWDNS"
+    echo "=================================================="
+    echo "DOMAIN NS  : $NS_DOMAIN"
+    echo "PUBLIC IP  : $PUBLIC_IP"
+    echo "UPSTREAM   : 127.0.0.1:22"
+    echo "SERVER KEY : /etc/slowdns/server.key"
+    echo "PUBLIC KEY : /etc/slowdns/server.pub"
+    echo "SERVER     : server.service"
+    echo "CLIENT     : client.service"
+    echo "=================================================="
+
+    success "Proses instalasi SlowDNS selesai."
+
+    echo
+    echo "Catatan:"
+    echo "- Pastikan delegasi DNS sudah benar."
+    echo "- Pastikan UDP port 53 diteruskan ke UDP 5300."
+    echo "- Pastikan firewall/provider mengizinkan UDP 53."
+    echo "- Status service aktif belum membuktikan tunnel berhasil."
+    echo
+}
+
+# ==========================================================
+# MAIN INSTALLATION
+# ==========================================================
+
+ns_domain_manual
+
+install_dependencies
+
+get_public_ip
 
 setup_dnstt
+
+check_service
+
+start_slowdns
+
+final_check
