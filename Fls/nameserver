@@ -25,7 +25,7 @@ DOMAIN_FILE="/etc/xray/domain"
 DNS_FILE="/etc/xray/dns"
 
 # CLOUDFLARE API CONFIGURATION
-CF_TOKEN="cfut_oguMI1x1orcXzYguqLTtK3KRagn4JBiAwF9fh8Mjf187dab0"
+CF_TOKEN=".   "
 CF_API="https://api.cloudflare.com/client/v4"
 
 DOH_URL="https://cloudflare-dns.com/dns-query"
