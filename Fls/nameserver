@@ -1,122 +1,170 @@
 #!/bin/bash
-# Installer SlowDNS (dnstt-server) - minta domain NS di awal, lalu install semuanya sampai running.
+# =====================================================================
+#  SlowDNS (dnstt-server) installer
+#  1. Meminta domain NS di awal
+#  2. Memasang semua dependensi, membangun dnstt-server, membuat kunci
+#  3. Mengarahkan UDP 53 -> 5300 (tidak bentrok dengan systemd-resolved)
+#  4. Membuat service systemd dan memverifikasinya
+#  5. Tes end-to-end lewat DNS publik, lalu menampilkan ringkasan
+#  Aman dijalankan ulang (idempotent). Kunci lama dipakai kembali.
+# =====================================================================
 set -euo pipefail
 
-# ---------- Konfigurasi (bisa di-override lewat env) ----------
-SSH_TARGET="${SSH_TARGET:-127.0.0.1:22}"   # tujuan forward tunnel
+# ---------- Konfigurasi (bisa di-override lewat environment) ----------
+SSH_TARGET="${SSH_TARGET:-127.0.0.1:2222}"   # tujuan akhir tunnel (host:port)
 DNSTT_PORT="${DNSTT_PORT:-5300}"           # port lokal dnstt-server
 GO_VER="${GO_VER:-1.22.6}"
+SKIP_SELFTEST="${SKIP_SELFTEST:-0}"        # 1 = lewati tes end-to-end
 CONF_DIR="/etc/slowdns"
 SRC_DIR="/opt/dnstt"
 BIN="/usr/local/bin/dnstt-server"
 SERVICE="slowdns"
+INFO_FILE="/root/slowdns-info.txt"
+TEST_BIN="/tmp/dnstt-client-test"
 
 die()  { echo -e "\n[ERROR] $*" >&2; exit 1; }
 info() { echo -e "\n[*] $*"; }
+warn() { echo -e "[!] $*" >&2; }
 
+trap 'rm -f "$TEST_BIN"' EXIT
+
+# ---------- Pemeriksaan awal ----------
 [[ $EUID -eq 0 ]] || die "Jalankan sebagai root (sudo -i)."
 command -v apt-get >/dev/null 2>&1 || die "Script ini hanya untuk Debian/Ubuntu."
+[[ "$DNSTT_PORT" =~ ^[0-9]+$ ]] || die "DNSTT_PORT harus berupa angka."
+[[ "$SSH_TARGET" =~ ^[^:]+:[0-9]+$ ]] || die "SSH_TARGET harus berformat host:port, contoh 127.0.0.1:22"
+TARGET_PORT="${SSH_TARGET##*:}"
 
-# ---------- 1. Minta domain NS (otomatis di awal) ----------
+# ---------- Minta domain NS ----------
 valid_domain() {
-	[[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]
+    [[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]
 }
 
 NS_DOMAIN="${NS_DOMAIN:-}"
 while true; do
-	if [[ -z "$NS_DOMAIN" ]]; then
-		# baca dari /dev/tty supaya tetap jalan saat dipakai lewat: curl ... | bash
-		if [[ -r /dev/tty ]]; then
-			read -r -p "Masukkan domain NS (contoh: ns.example.com): " NS_DOMAIN </dev/tty || true
-		else
-			die "Tidak ada terminal. Jalankan: NS_DOMAIN=ns.example.com bash $0"
-		fi
-	fi
-	NS_DOMAIN="$(echo "$NS_DOMAIN" | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
-	if valid_domain "$NS_DOMAIN"; then
-		break
-	fi
-	echo "Format domain tidak valid, coba lagi."
-	NS_DOMAIN=""
+    if [[ -z "$NS_DOMAIN" ]]; then
+        # baca dari /dev/tty supaya tetap jalan saat dipakai lewat: curl ... | bash
+        if [[ -r /dev/tty ]]; then
+            read -r -p "Masukkan domain NS (contoh: ns-omg.example.com): " NS_DOMAIN </dev/tty \
+                || die "Input dibatalkan."
+        else
+            die "Tidak ada terminal. Jalankan: NS_DOMAIN=ns.example.com bash $0"
+        fi
+    fi
+    NS_DOMAIN="$(echo "$NS_DOMAIN" | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
+    if valid_domain "$NS_DOMAIN"; then
+        break
+    fi
+    echo "Format domain tidak valid, coba lagi."
+    NS_DOMAIN=""
 done
-echo "Domain NS: ${NS_DOMAIN}"
+echo "Domain NS : ${NS_DOMAIN}"
+echo "Tujuan    : ${SSH_TARGET}"
 
-# ---------- 2. Paket dasar ----------
+# ---------- [1/7] Paket ----------
 info "[1/7] Menginstal paket yang dibutuhkan..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections
 echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections
-apt-get install -y curl wget git ca-certificates build-essential iptables iptables-persistent iproute2
+apt-get install -y curl git ca-certificates build-essential iptables iptables-persistent iproute2
 
-# ---------- 3. Go ----------
+# ---------- [2/7] Go ----------
 info "[2/7] Menyiapkan Go ${GO_VER}..."
 case "$(uname -m)" in
-	x86_64)        GOARCH="amd64" ;;
-	aarch64|arm64) GOARCH="arm64" ;;
-	*) die "Arsitektur $(uname -m) belum didukung." ;;
+    x86_64)        GOARCH="amd64" ;;
+    aarch64|arm64) GOARCH="arm64" ;;
+    *) die "Arsitektur $(uname -m) belum didukung." ;;
 esac
 if [[ ! -x /usr/local/go/bin/go ]]; then
-	curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/go${GO_VER}.linux-${GOARCH}.tar.gz" \
-		|| die "Gagal mengunduh Go ${GO_VER}."
-	rm -rf /usr/local/go
-	tar -C /usr/local -xzf /tmp/go.tgz
-	rm -f /tmp/go.tgz
+    curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/go${GO_VER}.linux-${GOARCH}.tar.gz" \
+        || die "Gagal mengunduh Go ${GO_VER}."
+    rm -rf /usr/local/go
+    tar -C /usr/local -xzf /tmp/go.tgz || die "Gagal mengekstrak Go."
+    rm -f /tmp/go.tgz
 fi
 export PATH="/usr/local/go/bin:${PATH}"
 go version >/dev/null || die "Go tidak terpasang dengan benar."
 
-# ---------- 4. Build dnstt-server ----------
+# ---------- [3/7] Build dnstt-server ----------
 info "[3/7] Mengunduh dan membangun dnstt-server..."
 if [[ -d "${SRC_DIR}/.git" ]]; then
-	git -C "$SRC_DIR" pull --ff-only || true
+    git -C "$SRC_DIR" pull --ff-only || warn "git pull gagal, memakai sumber yang sudah ada."
 else
-	git clone https://www.bamsoftware.com/git/dnstt.git "$SRC_DIR" \
-		|| die "Gagal clone repo dnstt."
+    git clone https://www.bamsoftware.com/git/dnstt.git "$SRC_DIR" \
+        || die "Gagal clone repo dnstt."
 fi
-( cd "${SRC_DIR}/dnstt-server" && go build -o "$BIN" )
+( cd "${SRC_DIR}/dnstt-server" && go build -o "$BIN" ) || die "dnstt-server gagal dibangun."
 chmod 755 "$BIN"
-[[ -x "$BIN" ]] || die "dnstt-server gagal dibangun."
+[[ -x "$BIN" ]] || die "dnstt-server tidak ditemukan setelah build."
 
-# ---------- 5. Kunci ----------
-info "[4/7] Membuat kunci server..."
+# ---------- [4/7] Kunci ----------
+info "[4/7] Menyiapkan kunci server..."
 install -d -m 700 "$CONF_DIR"
 if [[ ! -f "${CONF_DIR}/server.key" || ! -f "${CONF_DIR}/server.pub" ]]; then
-	"$BIN" -gen-key -privkey-file "${CONF_DIR}/server.key" -pubkey-file "${CONF_DIR}/server.pub"
+    "$BIN" -gen-key -privkey-file "${CONF_DIR}/server.key" -pubkey-file "${CONF_DIR}/server.pub"
+    echo "Kunci baru dibuat."
+else
+    echo "Kunci lama dipakai kembali (public key tidak berubah)."
 fi
 chmod 600 "${CONF_DIR}/server.key"
 chmod 644 "${CONF_DIR}/server.pub"
 PUBKEY="$(tr -d '\r\n' < "${CONF_DIR}/server.pub")"
 echo "$NS_DOMAIN" > "${CONF_DIR}/domain"
 
-# ---------- 6. Firewall: 53 -> 5300 ----------
-info "[5/7] Mengatur iptables (53 -> ${DNSTT_PORT})..."
-IFACE="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-IFACE="${IFACE:-eth0}"
+# Matikan service lama (server.service / client.service) dari installer sebelumnya
+for legacy in server client; do
+    f="/etc/systemd/system/${legacy}.service"
+    if [[ -f "$f" ]] && grep -q "/etc/slowdns/dnstt" "$f"; then
+        warn "Menonaktifkan service lama ${legacy}.service"
+        systemctl disable --now "${legacy}.service" >/dev/null 2>&1 || true
+        rm -f "$f"
+    fi
+done
+systemctl daemon-reload
 
-add_rule() {  # add_rule [-t table] CHAIN ...  (tambah hanya jika belum ada)
-	if iptables -C "$@" 2>/dev/null; then return 0; fi
-	iptables -I "$@"
+# ---------- [5/7] Firewall: 53 -> 5300 ----------
+info "[5/7] Mengatur iptables (UDP 53 -> ${DNSTT_PORT})..."
+add_rule() {  # add_rule [-t tabel] CHAIN aturan...   (tambah hanya jika belum ada)
+    local table=()
+    if [[ "$1" == "-t" ]]; then table=(-t "$2"); shift 2; fi
+    local chain="$1"; shift
+    if ! iptables ${table[@]+"${table[@]}"} -C "$chain" "$@" 2>/dev/null; then
+        iptables ${table[@]+"${table[@]}"} -I "$chain" "$@"
+    fi
 }
 add_rule INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT
 add_rule INPUT -p udp --dport 53 -j ACCEPT
-add_rule INPUT -p tcp --dport 53 -j ACCEPT
-add_rule -t nat PREROUTING -i "$IFACE" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT"
+# tanpa "-i <interface>" supaya tetap jalan walau nama interface berbeda
+add_rule -t nat PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT"
+
+mkdir -p /etc/iptables
 netfilter-persistent save >/dev/null 2>&1 || iptables-save > /etc/iptables/rules.v4
 
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-	ufw allow 53/udp >/dev/null
-	ufw allow 53/tcp >/dev/null
-	ufw allow "${DNSTT_PORT}/udp" >/dev/null
+    ufw allow 53/udp >/dev/null
+    ufw allow "${DNSTT_PORT}/udp" >/dev/null
 fi
 
-# ---------- 7. Service systemd ----------
+# ---------- [6/7] Service systemd ----------
 info "[6/7] Membuat service systemd..."
+systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+if ss -H -ulpn | grep -q ":${DNSTT_PORT} "; then
+    ss -H -ulpn | grep ":${DNSTT_PORT} " >&2 || true
+    die "Port ${DNSTT_PORT}/udp sudah dipakai proses lain. Ubah dengan DNSTT_PORT=xxxxx."
+fi
+
+if ! ss -H -tln | awk '{print $4}' | grep -qE "[:.]${TARGET_PORT}$"; then
+    warn "Belum ada layanan yang listening di port ${TARGET_PORT} (tujuan tunnel ${SSH_TARGET})."
+    warn "Pastikan sshd/dropbear aktif di sana, atau jalankan ulang dengan SSH_TARGET=127.0.0.1:<port>."
+fi
+
 cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
 [Unit]
 Description=SlowDNS (dnstt-server)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -133,32 +181,113 @@ systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
 systemctl restart "$SERVICE"
 
-# ---------- 8. Verifikasi ----------
-info "[7/7] Verifikasi..."
-sleep 2
-systemctl is-active --quiet "$SERVICE" || {
-	journalctl -u "$SERVICE" --no-pager -n 20 || true
-	die "Service ${SERVICE} tidak berjalan."
-}
-ss -ulpn | grep -q ":${DNSTT_PORT}" || die "Port ${DNSTT_PORT}/udp tidak listening."
+# ---------- [7/7] Verifikasi ----------
+info "[7/7] Verifikasi service..."
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if systemctl is-active --quiet "$SERVICE" && ss -H -ulpn | grep -q ":${DNSTT_PORT} "; then
+        break
+    fi
+    sleep 1
+done
+if ! systemctl is-active --quiet "$SERVICE"; then
+    journalctl -u "$SERVICE" --no-pager -n 20 || true
+    die "Service ${SERVICE} tidak berjalan."
+fi
+ss -H -ulpn | grep -q ":${DNSTT_PORT} " || die "Port ${DNSTT_PORT}/udp tidak listening."
+echo "Service aktif dan listening di ${DNSTT_PORT}/udp."
 
-SERVER_IP="$(ip -4 addr show "$IFACE" | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)"
+# ---------- IP server ----------
+get_public_ip() {
+    local url ip
+    for url in https://icanhazip.com https://api.ipify.org https://checkip.amazonaws.com https://ifconfig.me; do
+        ip="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')" || true
+        if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+IFACE="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+IFACE="${IFACE:-eth0}"
+LOCAL_IP="$(ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)"
+PUBLIC_IP="$(get_public_ip || true)"
+SHOW_IP="${PUBLIC_IP:-${LOCAL_IP:-<IP_publik_VPS>}}"
+
+# ---------- Tes end-to-end lewat DNS publik ----------
+SELFTEST_MSG="dilewati"
+selftest() {
+    local port banner pid
+    info "Tes end-to-end lewat resolver publik 1.1.1.1 (sekitar 30 detik)..."
+    if ! ( cd "${SRC_DIR}/dnstt-client" && go build -o "$TEST_BIN" ) >/dev/null 2>&1; then
+        SELFTEST_MSG="tidak bisa dijalankan (build klien tes gagal)"
+        return 0
+    fi
+    port="$(shuf -i 20000-60000 -n 1)"
+    while ss -H -tln | grep -q ":${port} "; do port="$(shuf -i 20000-60000 -n 1)"; done
+
+    "$TEST_BIN" -udp 1.1.1.1:53 -pubkey-file "${CONF_DIR}/server.pub" "$NS_DOMAIN" "127.0.0.1:${port}" \
+        >/tmp/dnstt-selftest.log 2>&1 &
+    pid=$!
+    sleep 6
+    banner="$(timeout 20 bash -c "exec 3<>/dev/tcp/127.0.0.1/${port}; read -t 15 -r l <&3; echo \"\$l\"" 2>/dev/null || true)"
+    kill "$pid" >/dev/null 2>&1 || true
+    wait "$pid" >/dev/null 2>&1 || true
+
+    if [[ "$banner" == SSH-* ]]; then
+        SELFTEST_MSG="LOLOS - tunnel DNS sampai ke SSH (${banner})"
+    else
+        SELFTEST_MSG="BELUM LOLOS - periksa NS record, UDP 53 di firewall provider, atau tujuan bukan SSH"
+    fi
+}
+if [[ "$SKIP_SELFTEST" != "1" ]]; then
+    selftest
+fi
+
+# ---------- Petunjuk DNS ----------
+if [[ "$NS_DOMAIN" == ns-* ]]; then
+    HOST_HINT="${NS_DOMAIN#ns-}"
+else
+    HOST_HINT="vps.${NS_DOMAIN#*.}"
+fi
+NS_LABEL="${NS_DOMAIN%%.*}"
+
+cat > "$INFO_FILE" <<EOF
+Domain NS  : ${NS_DOMAIN}
+Public key : ${PUBKEY}
+Tujuan     : ${SSH_TARGET}
+IP publik  : ${SHOW_IP}
+EOF
 
 cat <<EOF
 
 =====================================================
- SlowDNS berhasil dipasang dan sedang berjalan
+ SlowDNS terpasang dan service sedang berjalan
 =====================================================
- Domain NS   : ${NS_DOMAIN}
- Public key  : ${PUBKEY}
- Forward ke  : ${SSH_TARGET}
- IP server   : ${SERVER_IP:-<IP_server>}
+ Domain NS    : ${NS_DOMAIN}
+ Public key   : ${PUBKEY}
+ Tujuan tunnel: ${SSH_TARGET}
+ IP publik    : ${SHOW_IP}
+ Tes end-to-end: ${SELFTEST_MSG}
 
- Yang masih harus kamu set di DNS (sekali saja):
-   1. A  record : <host-vps>.domainkamu.com  -> ${SERVER_IP:-<IP_server>}  (DNS only, bukan proxied)
-   2. NS record : ${NS_DOMAIN}  -> <host-vps>.domainkamu.com
+ Record DNS yang harus ada (di panel DNS domain kamu):
+   A  : ${HOST_HINT}  ->  ${SHOW_IP}   (DNS only, bukan proxied)
+   NS : ${NS_LABEL}  ->  ${HOST_HINT}
+   (contoh di atas; sesuaikan nama host dengan A record milikmu)
+
+ Pengaturan di aplikasi klien:
+   Nameserver : ${NS_DOMAIN}
+   Public key : salin dari atas / ${CONF_DIR}/server.pub
+   DNS server : 1.1.1.1  (atau 8.8.8.8)
+   Akun SSH   : user dan password yang valid di VPS ini
+
+ Catatan penting:
+   - Buka UDP 53 di firewall/Security Group panel provider VPS.
+   - Port 80/443 TIDAK dipakai SlowDNS; trafiknya lewat UDP 53.
+   - Jika tes "BELUM LOLOS", lihat: journalctl -u ${SERVICE} -f
+     dan: tcpdump -ni ${IFACE} udp port 53
 
  Cek status : systemctl status ${SERVICE}
- Lihat log  : journalctl -u ${SERVICE} -f
+ Ringkasan  : ${INFO_FILE}
 =====================================================
 EOF
