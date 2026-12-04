@@ -1,3 +1,4 @@
+
 #!/bin/bash
 set -Eeuo pipefail
 
@@ -5,6 +6,8 @@ set -Eeuo pipefail
 # RIPZZ STORE - AUTOMATIC SLOWDNS INSTALLER
 # DNSTT SERVER + CLIENT
 # Ubuntu 20.04/22.04/24.04 - Debian 10+
+# TANPA CLOUDFLARE API TOKEN
+# HANYA INPUT DOMAIN NS
 # ==========================================================
 
 INSTALL_DIR="/etc/slowdns"
@@ -23,10 +26,6 @@ CLIENT_SERVICE="dnstt-client"
 LOG_FILE="/var/log/slowdns-install.log"
 DOMAIN_FILE="/etc/xray/domain"
 DNS_FILE="/etc/xray/dns"
-
-# CLOUDFLARE API CONFIGURATION
-CF_TOKEN=".   "
-CF_API="https://api.cloudflare.com/client/v4"
 
 DOH_URL="https://cloudflare-dns.com/dns-query"
 LOCAL_PORT="7000"
@@ -125,9 +124,8 @@ if [[ ! -s "$DOMAIN_FILE" ]]; then
     exit 1
 fi
 
-ZONE_DOMAIN="$(tr -d '[:space:]' < "$DOMAIN_FILE" | tr '[:upper:]' '[:lower:]')"
-
-ZONE_DOMAIN="${ZONE_DOMAIN%.}"
+MAIN_DOMAIN="$(tr -d '[:space:]' < "$DOMAIN_FILE" | tr '[:upper:]' '[:lower:]')"
+MAIN_DOMAIN="${MAIN_DOMAIN%.}"
 
 valid_domain() {
     local d="$1"
@@ -137,16 +135,16 @@ valid_domain() {
     [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]
 }
 
-if ! valid_domain "$ZONE_DOMAIN"; then
+if ! valid_domain "$MAIN_DOMAIN"; then
     error "Domain utama di $DOMAIN_FILE tidak valid."
     exit 1
 fi
 
-# Domain tunnel otomatis
-TUNNEL_DOMAIN="t.${ZONE_DOMAIN}"
+# Domain tunnel dibuat otomatis.
+TUNNEL_DOMAIN="t.${MAIN_DOMAIN}"
 
 # ==========================================================
-# NS INPUT - SATU-SATUNYA INPUT DOMAIN
+# NS INPUT - SATU-SATUNYA INPUT MANUAL
 # ==========================================================
 
 echo
@@ -154,7 +152,7 @@ echo "=================================================="
 echo "          RIPZZ STORE SLOWDNS INSTALLER"
 echo "=================================================="
 echo
-echo "Domain utama : $ZONE_DOMAIN"
+echo "Domain utama : $MAIN_DOMAIN"
 echo "Domain tunnel: $TUNNEL_DOMAIN"
 echo
 
@@ -170,8 +168,13 @@ while true; do
         continue
     fi
 
-    if [[ "$NS_HOST" != *."$ZONE_DOMAIN" ]]; then
-        warn "Domain NS harus berada di dalam domain utama."
+    if [[ "$NS_HOST" != *."$MAIN_DOMAIN" ]]; then
+        warn "Domain NS harus berada di bawah domain utama: $MAIN_DOMAIN"
+        continue
+    fi
+
+    if [[ "$NS_HOST" == "$MAIN_DOMAIN" ]]; then
+        warn "Domain NS tidak boleh sama dengan domain utama."
         continue
     fi
 
@@ -184,8 +187,37 @@ while true; do
 done
 
 # ==========================================================
-# AUTOMATIC SSH PORT DETECTION
+# INSTALL DEPENDENCIES
 # ==========================================================
+
+export DEBIAN_FRONTEND=noninteractive
+
+info "Memperbarui repository paket..."
+
+apt-get update -y
+
+info "Menginstal paket pendukung..."
+
+apt-get install -y \
+    curl \
+    wget \
+    jq \
+    ca-certificates \
+    tar \
+    gzip \
+    build-essential \
+    dnsutils \
+    iproute2 \
+    procps \
+    coreutils
+
+success "Paket pendukung tersedia."
+
+# ==========================================================
+# SSH PORT DETECTION
+# ==========================================================
+
+info "Mendeteksi port SSH..."
 
 SSH_PORT=""
 
@@ -203,16 +235,13 @@ if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]] ||
     exit 1
 fi
 
-if ! command -v ss >/dev/null 2>&1; then
-    error "Perintah ss tidak tersedia."
-    exit 1
-fi
-
 if ! ss -lntH | awk -v p=":$SSH_PORT" '$4 ~ (p "$") {found=1} END {exit !found}'; then
     error "Tidak ditemukan layanan TCP SSH pada port $SSH_PORT."
     error "Periksa konfigurasi SSH VPS."
     exit 1
 fi
+
+success "Port SSH terdeteksi: $SSH_PORT"
 
 # ==========================================================
 # PUBLIC IP DETECTION
@@ -227,7 +256,6 @@ if ! [[ "$PUBLIC_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
     exit 1
 fi
 
-# Validasi setiap oktet
 IFS='.' read -r O1 O2 O3 O4 <<< "$PUBLIC_IP"
 
 for octet in "$O1" "$O2" "$O3" "$O4"; do
@@ -243,13 +271,18 @@ success "IPv4 VPS: $PUBLIC_IP"
 # PORT 53 CHECK
 # ==========================================================
 
-if ss -lunp | awk '$5 ~ /:53$/ {found=1} END {exit !found}'; then
+info "Memeriksa UDP port 53..."
+
+if ss -lunH | awk '$5 ~ /:53$/ {found=1} END {exit !found}'; then
     error "UDP port 53 sedang digunakan layanan lain."
     ss -lunp | awk '$5 ~ /:53$/'
     echo
-    error "Hentikan atau pindahkan layanan yang menggunakan UDP 53 sebelum melanjutkan."
+    error "Hentikan atau pindahkan layanan tersebut sebelum instalasi."
+    error "Installer tidak akan menghentikan layanan lain secara otomatis."
     exit 1
 fi
+
+success "UDP port 53 tersedia."
 
 # ==========================================================
 # CONFIGURATION SUMMARY
@@ -259,7 +292,7 @@ echo
 echo "================ CONFIGURATION ================="
 echo "OS             : $PRETTY_NAME"
 echo "Architecture   : $ARCH"
-echo "Main Domain    : $ZONE_DOMAIN"
+echo "Main Domain    : $MAIN_DOMAIN"
 echo "Tunnel Domain  : $TUNNEL_DOMAIN"
 echo "NS Domain      : $NS_HOST"
 echo "Public IP      : $PUBLIC_IP"
@@ -269,246 +302,47 @@ echo "Local Port     : $LOCAL_PORT"
 echo "================================================"
 echo
 
-read -rp "Mulai instalasi SlowDNS? [y/N]: " CONFIRM
-
-if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-    warn "Instalasi dibatalkan."
-    exit 0
-fi
-
 # ==========================================================
-# DEPENDENCIES
+# CREATE INSTALL DIRECTORY
 # ==========================================================
 
-export DEBIAN_FRONTEND=noninteractive
-
-info "Mengupdate repository..."
-
-apt-get update -y
-
-apt-get install -y \
-    curl \
-    wget \
-    jq \
-    ca-certificates \
-    tar \
-    gzip \
-    build-essential \
-    dnsutils \
-    iproute2 \
-    procps
-
-success "Paket pendukung tersedia."
-
-# ==========================================================
-# CLOUDFLARE API
-# ==========================================================
-
-cf_request() {
-
-    local METHOD="$1"
-    local URL="$2"
-    local DATA="${3:-}"
-
-    local RESPONSE
-
-    if [[ -n "$DATA" ]]; then
-        RESPONSE="$(curl -sS \
-            -X "$METHOD" "$URL" \
-            -H "Authorization: Bearer $CF_TOKEN" \
-            -H "Content-Type: application/json" \
-            --data "$DATA")"
-    else
-        RESPONSE="$(curl -sS \
-            -X "$METHOD" "$URL" \
-            -H "Authorization: Bearer $CF_TOKEN" \
-            -H "Content-Type: application/json")"
-    fi
-
-    if ! jq -e '.success == true' >/dev/null <<< "$RESPONSE"; then
-        echo "$RESPONSE" | jq . >&2 || true
-        error "Cloudflare API request gagal."
-        return 1
-    fi
-
-    printf '%s' "$RESPONSE"
-}
-
-# ==========================================================
-# AUTOMATIC CLOUDFLARE ZONE DETECTION
-# ==========================================================
-
-info "Mendeteksi zona Cloudflare..."
-
-IFS='.' read -ra LABELS <<< "$ZONE_DOMAIN"
-
-ZONE_ID=""
-CF_ZONE=""
-
-for ((i=0; i<${#LABELS[@]}-1; i++)); do
-
-    CANDIDATE="$(IFS='.'; echo "${LABELS[*]:$i}")"
-
-    ZONE_RESPONSE="$(cf_request GET \
-        "$CF_API/zones?name=$CANDIDATE&status=active")"
-
-    FOUND_ID="$(jq -r --arg name "$CANDIDATE" \
-        '.result[] | select(.name == $name) | .id' \
-        <<< "$ZONE_RESPONSE" | head -n1)"
-
-    if [[ -n "$FOUND_ID" && "$FOUND_ID" != "null" ]]; then
-        ZONE_ID="$FOUND_ID"
-        CF_ZONE="$CANDIDATE"
-        break
-    fi
-
-done
-
-if [[ -z "$ZONE_ID" ]]; then
-    error "Zona Cloudflare tidak ditemukan."
-    error "Pastikan domain berada di akun Cloudflare yang benar."
-    exit 1
-fi
-
-if [[ "$ZONE_DOMAIN" != "$CF_ZONE" && "$ZONE_DOMAIN" != *."$CF_ZONE" ]]; then
-    error "Domain SSL bukan bagian dari zona Cloudflare."
-    exit 1
-fi
-
-success "Zona Cloudflare: $CF_ZONE"
-
-# ==========================================================
-# CLOUDFLARE DNS RECORD HELPERS
-# ==========================================================
-
-cf_get_records() {
-
-    local NAME="$1"
-
-    cf_request GET \
-        "$CF_API/zones/$ZONE_ID/dns_records?name=$NAME&per_page=100"
-}
-
-cf_upsert() {
-
-    local TYPE="$1"
-    local NAME="$2"
-    local CONTENT="$3"
-
-    local URL="$CF_API/zones/$ZONE_ID/dns_records"
-
-    local RECORDS
-    RECORDS="$(cf_get_records "$NAME")"
-
-    local RECORD_ID
-    RECORD_ID="$(jq -r --arg type "$TYPE" \
-        '.result[] | select(.type == $type) | .id' \
-        <<< "$RECORDS" | head -n1)"
-
-    # Jangan menimpa tipe record lain.
-    local CONFLICT
-
-    CONFLICT="$(jq -r --arg type "$TYPE" \
-        '.result[] | select(.type != $type) | "\(.type) \(.name)"' \
-        <<< "$RECORDS")"
-
-    if [[ -n "$CONFLICT" ]]; then
-        error "Terdapat DNS record yang bertabrakan pada $NAME:"
-        echo "$CONFLICT"
-        error "Periksa record tersebut secara manual di Cloudflare."
-        return 1
-    fi
-
-    local DATA
-
-    if [[ "$TYPE" == "A" ]]; then
-        DATA="$(jq -n \
-            --arg name "$NAME" \
-            --arg content "$CONTENT" \
-            '{type:"A",name:$name,content:$content,ttl:1,proxied:false}')"
-    else
-        DATA="$(jq -n \
-            --arg name "$NAME" \
-            --arg content "$CONTENT" \
-            '{type:"NS",name:$name,content:$content,ttl:1}')"
-    fi
-
-    if [[ -n "$RECORD_ID" ]]; then
-        info "Memperbarui record $TYPE: $NAME"
-
-        cf_request PATCH "$URL/$RECORD_ID" "$DATA" >/dev/null
-    else
-        info "Membuat record $TYPE: $NAME"
-
-        cf_request POST "$URL" "$DATA" >/dev/null
-    fi
-
-    success "DNS $TYPE $NAME berhasil."
-}
-
-# ==========================================================
-# CREATE DNS
-# ==========================================================
-
-info "Mengonfigurasi DNS Cloudflare..."
-
-cf_upsert A "$NS_HOST" "$PUBLIC_IP"
-
-cf_upsert NS "$TUNNEL_DOMAIN" "$NS_HOST"
-
-success "DNS Cloudflare selesai dikonfigurasi."
-
-# ==========================================================
-# DNS FILE INTEGRATION
-# ==========================================================
-
-mkdir -p /etc/xray "$INSTALL_DIR"
-
-# Mempertahankan format integrasi lama:
-# /etc/xray/dns berisi hostname NS.
-
-echo "$NS_HOST" > "$DNS_FILE"
-
-echo "$TUNNEL_DOMAIN" > "$INSTALL_DIR/tunnel-domain"
-
-echo "$ZONE_DOMAIN" > "$INSTALL_DIR/main-domain"
-
-echo "$NS_HOST" > "$INSTALL_DIR/ns-host"
-
-success "Konfigurasi DNS disimpan."
+mkdir -p "$INSTALL_DIR"
+mkdir -p "$BIN_DIR"
+mkdir -p "$SERVICE_DIR"
+mkdir -p /etc/xray
 
 # ==========================================================
 # GO INSTALLATION
 # ==========================================================
 
-info "Memeriksa Go..."
+info "Memeriksa instalasi Go..."
 
 if ! command -v go >/dev/null 2>&1; then
 
-    info "Mengunduh Go resmi..."
+    info "Mengambil informasi Go resmi..."
 
-    GO_JSON="$(curl -fsSL \
+    GO_JSON="$(curl -fsSL --max-time 30 \
         "https://go.dev/dl/?mode=json")"
-
-    GO_VERSION="$(jq -r '.[0].version' <<< "$GO_JSON")"
 
     GO_FILE="$(jq -r \
         --arg arch "$GO_ARCH" \
-        '.[] | select(.version == "'"$GO_VERSION"'") |
-        .files[] |
-        select(.os == "linux" and .arch == $arch and .kind == "archive") |
+        '.[0].files[] |
+        select(.os=="linux" and .arch==$arch and .kind=="archive") |
         .filename' <<< "$GO_JSON" | head -n1)"
 
     GO_SHA="$(jq -r \
         --arg filename "$GO_FILE" \
-        '.[0].files[] | select(.filename == $filename) | .sha256' \
-        <<< "$GO_JSON")"
+        '.[0].files[] |
+        select(.filename==$filename) |
+        .sha256' <<< "$GO_JSON")"
 
     if [[ -z "$GO_FILE" || "$GO_FILE" == "null" ||
           -z "$GO_SHA" || "$GO_SHA" == "null" ]]; then
         error "Informasi paket Go tidak valid."
         exit 1
     fi
+
+    info "Mengunduh $GO_FILE..."
 
     wget -q \
         "https://go.dev/dl/$GO_FILE" \
@@ -534,13 +368,18 @@ fi
 
 export PATH="/usr/local/go/bin:$PATH"
 
+if ! command -v go >/dev/null 2>&1; then
+    error "Go tidak berhasil dipasang."
+    exit 1
+fi
+
 success "$(go version)"
 
 # ==========================================================
-# INSTALL DNSTT
+# INSTALL DNSTT SERVER AND CLIENT
 # ==========================================================
 
-info "Membangun DNSTT Server dan Client resmi..."
+info "Membangun DNSTT Server dan Client..."
 
 export GOBIN="$BIN_DIR"
 
@@ -552,7 +391,7 @@ if [[ ! -x "$SERVER_BIN" || ! -x "$CLIENT_BIN" ]]; then
     exit 1
 fi
 
-success "DNSTT Server dan Client berhasil dibuat."
+success "DNSTT Server dan Client berhasil dipasang."
 
 # ==========================================================
 # GENERATE KEY
@@ -604,7 +443,6 @@ ExecStart=$SERVER_BIN -udp :53 -privkey-file $SERVER_KEY $TUNNEL_DOMAIN 127.0.0.
 
 Restart=always
 RestartSec=5
-
 LimitNOFILE=65535
 
 StandardOutput=journal
@@ -623,7 +461,7 @@ info "Membuat DNSTT Client service..."
 cat > "$SERVICE_DIR/$CLIENT_SERVICE.service" <<EOF
 [Unit]
 Description=RIPZZ STORE DNSTT Client
-After=network-online.target $SERVER_SERVICE.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -635,7 +473,6 @@ ExecStart=$CLIENT_BIN -doh $DOH_URL -pubkey-file $SERVER_PUB $TUNNEL_DOMAIN 127.
 
 Restart=always
 RestartSec=10
-
 LimitNOFILE=65535
 
 StandardOutput=journal
@@ -654,21 +491,22 @@ info "Memeriksa firewall UFW..."
 if command -v ufw >/dev/null 2>&1; then
 
     if ufw status 2>/dev/null | grep -q "Status: active"; then
-
         ufw allow 53/udp
-
         success "UDP 53 dibuka melalui UFW."
+    else
+        info "UFW tidak aktif. Tidak ada perubahan firewall."
     fi
 
+else
+    info "UFW tidak ditemukan."
 fi
 
 # ==========================================================
-# SAVE CONFIG
+# SAVE CONFIGURATION
 # ==========================================================
 
 cat > "$INSTALL_DIR/config" <<EOF
-ZONE_DOMAIN=$ZONE_DOMAIN
-CF_ZONE=$CF_ZONE
+MAIN_DOMAIN=$MAIN_DOMAIN
 TUNNEL_DOMAIN=$TUNNEL_DOMAIN
 NS_HOST=$NS_HOST
 PUBLIC_IP=$PUBLIC_IP
@@ -679,6 +517,15 @@ EOF
 
 chmod 600 "$INSTALL_DIR/config"
 
+# Integrasi dengan script VPN lama.
+echo "$NS_HOST" > "$DNS_FILE"
+
+echo "$MAIN_DOMAIN" > "$INSTALL_DIR/main-domain"
+echo "$TUNNEL_DOMAIN" > "$INSTALL_DIR/tunnel-domain"
+echo "$NS_HOST" > "$INSTALL_DIR/ns-host"
+
+success "Konfigurasi SlowDNS disimpan."
+
 # ==========================================================
 # ENABLE SERVER
 # ==========================================================
@@ -686,19 +533,14 @@ chmod 600 "$INSTALL_DIR/config"
 info "Mengaktifkan DNSTT Server..."
 
 systemctl daemon-reload
-
 systemctl enable "$SERVER_SERVICE"
-
 systemctl restart "$SERVER_SERVICE"
 
 sleep 3
 
 if ! systemctl is-active --quiet "$SERVER_SERVICE"; then
-
     error "DNSTT Server gagal berjalan."
-
     journalctl -u "$SERVER_SERVICE" -n 40 --no-pager
-
     exit 1
 fi
 
@@ -711,38 +553,15 @@ success "DNSTT Server aktif."
 info "Mengaktifkan DNSTT Client..."
 
 systemctl enable "$CLIENT_SERVICE"
-
 systemctl restart "$CLIENT_SERVICE"
 
 sleep 3
 
 if ! systemctl is-active --quiet "$CLIENT_SERVICE"; then
-
     warn "DNSTT Client belum aktif."
-
     journalctl -u "$CLIENT_SERVICE" -n 30 --no-pager
-
 else
-
     success "DNSTT Client aktif."
-
-fi
-
-# ==========================================================
-# DNS PROPAGATION CHECK
-# ==========================================================
-
-echo
-info "Memeriksa DNS delegation..."
-
-if command -v dig >/dev/null 2>&1; then
-
-    sleep 2
-
-    dig +time=3 +tries=1 NS "$TUNNEL_DOMAIN" @1.1.1.1 || true
-
-    dig +time=3 +tries=1 A "$NS_HOST" @1.1.1.1 || true
-
 fi
 
 # ==========================================================
@@ -757,7 +576,7 @@ echo "=========================================================="
 echo
 echo "DOMAIN"
 echo "------"
-echo "Main Domain : $ZONE_DOMAIN"
+echo "Main Domain : $MAIN_DOMAIN"
 echo "Tunnel      : $TUNNEL_DOMAIN"
 echo "NS Domain   : $NS_HOST"
 
@@ -775,6 +594,30 @@ echo "Transport   : Cloudflare DoH"
 echo "Local Port  : 127.0.0.1:$LOCAL_PORT"
 
 echo
+echo "=========================================================="
+echo "        CLOUDFLARE DNS - MANUAL CONFIGURATION"
+echo "=========================================================="
+
+echo
+echo "Buat dua DNS record berikut di dashboard Cloudflare:"
+echo
+echo "RECORD 1"
+echo "Type    : A"
+echo "Name    : $NS_HOST"
+echo "Content : $PUBLIC_IP"
+echo "Proxy   : DNS Only (awan abu-abu)"
+echo "TTL     : Auto"
+echo
+echo "RECORD 2"
+echo "Type    : NS"
+echo "Name    : $TUNNEL_DOMAIN"
+echo "Content : $NS_HOST"
+echo "TTL     : Auto"
+echo
+echo "Pastikan domain utama menggunakan nameserver Cloudflare."
+echo "Pastikan UDP port 53 juga dibuka di firewall provider VPS."
+echo
+
 echo "PUBLIC KEY"
 echo "----------"
 cat "$SERVER_PUB"
@@ -788,7 +631,6 @@ echo "$SERVER_PUB"
 echo
 echo "SERVICE STATUS"
 echo "--------------"
-
 systemctl is-active "$SERVER_SERVICE" || true
 systemctl is-active "$CLIENT_SERVICE" || true
 
