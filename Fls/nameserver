@@ -1,65 +1,164 @@
 #!/bin/bash
+# Installer SlowDNS (dnstt-server) - minta domain NS di awal, lalu install semuanya sampai running.
 set -euo pipefail
-REPOS="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
-ns_domain_cloudflare() {
-	DOMAIN="satsetvpn.web.id"
-	DOMAIN_PATH=$(cat /etc/xray/domain)
-	SUB=$(cat /etc/xray/domain | cut -d "." -f1)
-	SUB_DOMAIN=${SUB}."satsetvpn.web.id"
-	NS_DOMAIN="ns-${SUB_DOMAIN}"
-	CF_ID="ajijainalganteng@gmail.com"
-    CF_KEY="507d5909dab363357fd089c9ff021e51"
 
-	IP=$(cat /usr/bin/ipsave)
-	echo "Updating DNS NS for ${NS_DOMAIN}..."
-	ZONE=$(
-		curl -sLX GET "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" | jq -r .result[0].id
-	)
+# ---------- Konfigurasi (bisa di-override lewat env) ----------
+SSH_TARGET="${SSH_TARGET:-127.0.0.1:22}"   # tujuan forward tunnel
+DNSTT_PORT="${DNSTT_PORT:-5300}"           # port lokal dnstt-server
+GO_VER="${GO_VER:-1.22.6}"
+CONF_DIR="/etc/slowdns"
+SRC_DIR="/opt/dnstt"
+BIN="/usr/local/bin/dnstt-server"
+SERVICE="slowdns"
 
-	RECORD=$(
-		curl -sLX GET "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?name=${NS_DOMAIN}" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" | jq -r .result[0].id
-	)
+die()  { echo -e "\n[ERROR] $*" >&2; exit 1; }
+info() { echo -e "\n[*] $*"; }
 
-	if [[ "${#RECORD}" -le 10 ]]; then
-		RECORD=$(
-			curl -sLX POST "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-			-H "X-Auth-Email: ${CF_ID}" \
-			-H "X-Auth-Key: ${CF_KEY}" \
-			-H "Content-Type: application/json" \
-			--data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}' | jq -r .result.id
-		)
+[[ $EUID -eq 0 ]] || die "Jalankan sebagai root (sudo -i)."
+command -v apt-get >/dev/null 2>&1 || die "Script ini hanya untuk Debian/Ubuntu."
+
+# ---------- 1. Minta domain NS (otomatis di awal) ----------
+valid_domain() {
+	[[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]
+}
+
+NS_DOMAIN="${NS_DOMAIN:-}"
+while true; do
+	if [[ -z "$NS_DOMAIN" ]]; then
+		# baca dari /dev/tty supaya tetap jalan saat dipakai lewat: curl ... | bash
+		if [[ -r /dev/tty ]]; then
+			read -r -p "Masukkan domain NS (contoh: ns.example.com): " NS_DOMAIN </dev/tty || true
+		else
+			die "Tidak ada terminal. Jalankan: NS_DOMAIN=ns.example.com bash $0"
+		fi
 	fi
+	NS_DOMAIN="$(echo "$NS_DOMAIN" | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
+	if valid_domain "$NS_DOMAIN"; then
+		break
+	fi
+	echo "Format domain tidak valid, coba lagi."
+	NS_DOMAIN=""
+done
+echo "Domain NS: ${NS_DOMAIN}"
 
-	RESULT=$(
-		curl -sLX PUT "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${RECORD}" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" \
-		--data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}'
-	)
-	echo $NS_DOMAIN >/etc/xray/dns
-}
+# ---------- 2. Paket dasar ----------
+info "[1/7] Menginstal paket yang dibutuhkan..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections
+echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections
+apt-get install -y curl wget git ca-certificates build-essential iptables iptables-persistent iproute2
 
-setup_dnstt() {
-	cd
-	mkdir -p /etc/slowdns
-	cd /etc/slowdns
-	wget -O dnstt-server "${REPOS}Fls/dnstt-server" >/dev/null 2>&1
-	chmod +x dnstt-server >/dev/null 2>&1
-	wget -O dnstt-client "${REPOS}Fls/dnstt-client" >/dev/null 2>&1
-	chmod +x dnstt-client >/dev/null 2>&1
-	./dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
-	chmod +x *
-	wget -O /etc/systemd/system/client.service "${REPOS}Fls/client" >/dev/null 2>&1
-	wget -O /etc/systemd/system/server.service "${REPOS}Fls/server" >/dev/null 2>&1
-	sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/client.service 
-	sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/server.service 
+# ---------- 3. Go ----------
+info "[2/7] Menyiapkan Go ${GO_VER}..."
+case "$(uname -m)" in
+	x86_64)        GOARCH="amd64" ;;
+	aarch64|arm64) GOARCH="arm64" ;;
+	*) die "Arsitektur $(uname -m) belum didukung." ;;
+esac
+if [[ ! -x /usr/local/go/bin/go ]]; then
+	curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/go${GO_VER}.linux-${GOARCH}.tar.gz" \
+		|| die "Gagal mengunduh Go ${GO_VER}."
+	rm -rf /usr/local/go
+	tar -C /usr/local -xzf /tmp/go.tgz
+	rm -f /tmp/go.tgz
+fi
+export PATH="/usr/local/go/bin:${PATH}"
+go version >/dev/null || die "Go tidak terpasang dengan benar."
+
+# ---------- 4. Build dnstt-server ----------
+info "[3/7] Mengunduh dan membangun dnstt-server..."
+if [[ -d "${SRC_DIR}/.git" ]]; then
+	git -C "$SRC_DIR" pull --ff-only || true
+else
+	git clone https://www.bamsoftware.com/git/dnstt.git "$SRC_DIR" \
+		|| die "Gagal clone repo dnstt."
+fi
+( cd "${SRC_DIR}/dnstt-server" && go build -o "$BIN" )
+chmod 755 "$BIN"
+[[ -x "$BIN" ]] || die "dnstt-server gagal dibangun."
+
+# ---------- 5. Kunci ----------
+info "[4/7] Membuat kunci server..."
+install -d -m 700 "$CONF_DIR"
+if [[ ! -f "${CONF_DIR}/server.key" || ! -f "${CONF_DIR}/server.pub" ]]; then
+	"$BIN" -gen-key -privkey-file "${CONF_DIR}/server.key" -pubkey-file "${CONF_DIR}/server.pub"
+fi
+chmod 600 "${CONF_DIR}/server.key"
+chmod 644 "${CONF_DIR}/server.pub"
+PUBKEY="$(tr -d '\r\n' < "${CONF_DIR}/server.pub")"
+echo "$NS_DOMAIN" > "${CONF_DIR}/domain"
+
+# ---------- 6. Firewall: 53 -> 5300 ----------
+info "[5/7] Mengatur iptables (53 -> ${DNSTT_PORT})..."
+IFACE="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+IFACE="${IFACE:-eth0}"
+
+add_rule() {  # add_rule [-t table] CHAIN ...  (tambah hanya jika belum ada)
+	if iptables -C "$@" 2>/dev/null; then return 0; fi
+	iptables -I "$@"
 }
-ns_domain_cloudflare
-setup_dnstt
+add_rule INPUT -p udp --dport "$DNSTT_PORT" -j ACCEPT
+add_rule INPUT -p udp --dport 53 -j ACCEPT
+add_rule INPUT -p tcp --dport 53 -j ACCEPT
+add_rule -t nat PREROUTING -i "$IFACE" -p udp --dport 53 -j REDIRECT --to-ports "$DNSTT_PORT"
+netfilter-persistent save >/dev/null 2>&1 || iptables-save > /etc/iptables/rules.v4
+
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+	ufw allow 53/udp >/dev/null
+	ufw allow 53/tcp >/dev/null
+	ufw allow "${DNSTT_PORT}/udp" >/dev/null
+fi
+
+# ---------- 7. Service systemd ----------
+info "[6/7] Membuat service systemd..."
+cat > "/etc/systemd/system/${SERVICE}.service" <<EOF
+[Unit]
+Description=SlowDNS (dnstt-server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=${BIN} -udp :${DNSTT_PORT} -privkey-file ${CONF_DIR}/server.key ${NS_DOMAIN} ${SSH_TARGET}
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable "$SERVICE" >/dev/null 2>&1
+systemctl restart "$SERVICE"
+
+# ---------- 8. Verifikasi ----------
+info "[7/7] Verifikasi..."
+sleep 2
+systemctl is-active --quiet "$SERVICE" || {
+	journalctl -u "$SERVICE" --no-pager -n 20 || true
+	die "Service ${SERVICE} tidak berjalan."
+}
+ss -ulpn | grep -q ":${DNSTT_PORT}" || die "Port ${DNSTT_PORT}/udp tidak listening."
+
+SERVER_IP="$(ip -4 addr show "$IFACE" | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)"
+
+cat <<EOF
+
+=====================================================
+ SlowDNS berhasil dipasang dan sedang berjalan
+=====================================================
+ Domain NS   : ${NS_DOMAIN}
+ Public key  : ${PUBKEY}
+ Forward ke  : ${SSH_TARGET}
+ IP server   : ${SERVER_IP:-<IP_server>}
+
+ Yang masih harus kamu set di DNS (sekali saja):
+   1. A  record : <host-vps>.domainkamu.com  -> ${SERVER_IP:-<IP_server>}  (DNS only, bukan proxied)
+   2. NS record : ${NS_DOMAIN}  -> <host-vps>.domainkamu.com
+
+ Cek status : systemctl status ${SERVICE}
+ Lihat log  : journalctl -u ${SERVICE} -f
+=====================================================
+EOF
