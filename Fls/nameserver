@@ -481,4 +481,41 @@ if [[ -n "$NS_DOMAIN" ]]; then
     systemctl restart "$SERVICE" >/dev/null 2>&1 || true
     sleep 2
     if systemctl is-active --quiet "$SERVICE"; then
-        SERVICE_NOTE="aktif dengan domain 
+        SERVICE_NOTE="aktif dengan domain NS ${NS_DOMAIN}"
+    else
+        SERVICE_NOTE="GAGAL aktif - lihat: journalctl -u ${SERVICE} -n 30"
+    fi
+fi
+
+cat > /root/slowdns-info.txt <<EOF
+dnstt      : ${DNSTT_TAG}
+Go         : ${GO_NOW}
+Public key : ${PUBKEY}
+Tujuan     : ${SSH_TARGET}
+Port dnstt : ${DNSTT_PORT}/udp
+Domain NS  : ${NS_DOMAIN:-<belum diatur>}
+EOF
+
+cat <<EOF
+
+=====================================================
+ SlowDNS selesai dipasang
+=====================================================
+ dnstt        : ${DNSTT_TAG}
+ Go           : ${GO_NOW}
+ Public key   : ${PUBKEY}
+ Tujuan tunnel: ${SSH_TARGET}
+ Port dnstt   : ${DNSTT_PORT}/udp  (UDP 53 diarahkan ke sini)
+ Service      : ${SERVICE_NOTE}
+
+ LANGKAH BERIKUTNYA - atur domain NS lewat menu:
+
+     slowdns-menu        (pilih 1: Atur / ubah domain NS)
+
+ Menu yang sama untuk status, tes end-to-end, log, dan update.
+ Menjalankan setup-slowdns.sh lagi = update ke versi terbaru
+ (kunci dan domain NS tidak berubah).
+
+ Jangan lupa: buka UDP 53 di firewall/Security Group provider VPS.
+=====================================================
+EOF
