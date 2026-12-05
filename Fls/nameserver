@@ -687,101 +687,533 @@ info "Mengaktifkan DNSTT Server..."
 
 if ! systemctl enable server.service; then
     die "Gagal mengaktifkan server.service."
+#!/bin/bash
+# ==========================================================
+# RIPZZ STORE - SLOWDNS INSTALLER V2
+# Official DNSTT Source + Go Build
+# Manual Nameserver Domain
+# SSH : 22 | DNS : 53 | DNSTT : 5300
+# ==========================================================
+
+set -Eeuo pipefail
+
+VERSION="RIPZZ SLOWDNS V2"
+SOURCE="https://www.bamsoftware.com/git/dnstt.git"
+REPOS="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Fls"
+
+DIR="/etc/slowdns"
+SERVER_UNIT="/etc/systemd/system/server.service"
+CLIENT_TEMPLATE="$DIR/client.service"
+DOMAIN_FILE="/etc/xray/dns"
+TUNNEL_FILE="/etc/xray/domain"
+
+SSH_PORT=22
+DNS_PORT=53
+DNSTT_PORT=5300
+CLIENT_PORT=2222
+
+RED='\033[1;31m'
+GREEN='\033[1;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+TMP=""
+BACKUP=""
+
+info()    { echo -e "${YELLOW}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[OK]${NC} $*"; }
+error()   { echo -e "${RED}[GAGAL]${NC} $*" >&2; }
+die()     { error "$*"; exit 1; }
+
+cleanup() {
+    [[ -n "$TMP" && -d "$TMP" ]] && rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# ==========================================================
+# CHECK SYSTEM
+# ==========================================================
+
+[[ $EUID -eq 0 ]] || die "Jalankan sebagai root."
+[[ -f /etc/os-release ]] || die "OS tidak dikenali."
+
+source /etc/os-release
+
+case "$ID" in
+    ubuntu|debian) ;;
+    *) die "Hanya mendukung Ubuntu dan Debian." ;;
+esac
+
+[[ -d /run/systemd/system ]] || die "Systemd tidak aktif."
+command -v systemctl >/dev/null || die "Systemd tidak ditemukan."
+
+ARCH="$(uname -m)"
+
+case "$ARCH" in
+    x86_64) GOARCH="amd64" ;;
+    aarch64|arm64) GOARCH="arm64" ;;
+    *) die "Arsitektur tidak didukung: $ARCH" ;;
+esac
+
+clear
+echo "=================================================="
+echo "             RIPZZ STORE SLOWDNS"
+echo "=================================================="
+echo
+echo "SSH upstream : 22"
+echo "DNS publik   : UDP 53"
+echo "DNSTT server : UDP 5300"
+echo
+echo "Masukkan hostname Nameserver secara manual."
+echo "Contoh: ns-vps.satsetvpn.web.id"
+echo
+
+read -rp "Masukkan Domain NS: " NS_DOMAIN
+
+NS_DOMAIN="${NS_DOMAIN,,}"
+NS_DOMAIN="${NS_DOMAIN%.}"
+
+[[ -n "$NS_DOMAIN" ]] || die "Domain NS wajib diisi."
+[[ ${#NS_DOMAIN} -le 253 ]] || die "Domain terlalu panjang."
+
+[[ "$NS_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] ||
+    die "Format domain NS tidak valid."
+
+success "Domain NS: $NS_DOMAIN"
+
+# ==========================================================
+# READ TUNNEL DOMAIN
+# ==========================================================
+
+[[ -s "$TUNNEL_FILE" ]] ||
+    die "File $TUNNEL_FILE tidak ditemukan atau kosong."
+
+TUNNEL_DOMAIN="$(head -n 1 "$TUNNEL_FILE" | tr -d '\r\n')"
+TUNNEL_DOMAIN="${TUNNEL_DOMAIN,,}"
+TUNNEL_DOMAIN="${TUNNEL_DOMAIN%.}"
+
+[[ "$TUNNEL_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] ||
+    die "Tunnel domain dalam /etc/xray/domain tidak valid."
+
+success "Tunnel domain: $TUNNEL_DOMAIN"
+
+# ==========================================================
+# TEMP DIRECTORY
+# ==========================================================
+
+TMP="$(mktemp -d)" || die "Gagal membuat direktori sementara."
+
+# ==========================================================
+# INSTALL DEPENDENCIES
+# ==========================================================
+
+export DEBIAN_FRONTEND=noninteractive
+
+info "Memperbarui daftar paket..."
+
+apt-get update -qq ||
+    die "Gagal apt update."
+
+info "Memasang Go, Git dan dependensi..."
+
+apt-get install -y \
+    git \
+    golang-go \
+    curl \
+    wget \
+    ca-certificates \
+    iptables \
+    iptables-persistent \
+    iproute2 \
+    dnsutils \
+    coreutils \
+    procps \
+    file ||
+    die "Gagal memasang dependensi."
+
+command -v go >/dev/null || die "Go tidak ditemukan."
+command -v git >/dev/null || die "Git tidak ditemukan."
+
+info "Go aktif: $(go version)"
+
+# ==========================================================
+# CHECK SSH
+# ==========================================================
+
+info "Memeriksa SSH port 22..."
+
+timeout 3 bash -c '</dev/tcp/127.0.0.1/22' 2>/dev/null ||
+    die "SSH tidak aktif di 127.0.0.1:22."
+
+success "SSH port 22 aktif."
+
+# ==========================================================
+# BACKUP
+# ==========================================================
+
+mkdir -p "$DIR" /etc/xray ||
+    die "Gagal membuat direktori."
+
+BACKUP="$DIR/backup_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$BACKUP" ||
+    die "Gagal membuat backup."
+
+for f in \
+    "$DIR/dnstt-server" \
+    "$DIR/dnstt-client" \
+    "$DIR/server.key" \
+    "$DIR/server.pub" \
+    "$DIR/domain" \
+    "$DIR/client.service" \
+    "$DOMAIN_FILE" \
+    "$SERVER_UNIT"; do
+
+    if [[ -e "$f" ]]; then
+        cp -a "$f" "$BACKUP/" ||
+            die "Gagal backup $f."
+    fi
+done
+
+success "Backup: $BACKUP"
+
+# ==========================================================
+# DOWNLOAD OFFICIAL DNSTT SOURCE
+# ==========================================================
+
+info "Mengunduh source DNSTT resmi..."
+
+git clone --depth 1 "$SOURCE" "$TMP/dnstt" ||
+    die "Gagal mengunduh source DNSTT."
+
+[[ -f "$TMP/dnstt/go.mod" ]] ||
+    die "go.mod tidak ditemukan."
+
+# ==========================================================
+# BUILD SERVER
+# ==========================================================
+
+info "Membangun DNSTT Server..."
+
+(
+    cd "$TMP/dnstt/dnstt-server"
+    GOTOOLCHAIN=auto go build \
+        -trimpath \
+        -ldflags="-s -w" \
+        -o "$TMP/dnstt-server" .
+) || die "Build DNSTT Server gagal."
+
+[[ -s "$TMP/dnstt-server" ]] ||
+    die "Binary server tidak terbentuk."
+
+# ==========================================================
+# BUILD CLIENT
+# ==========================================================
+
+info "Membangun DNSTT Client..."
+
+(
+    cd "$TMP/dnstt/dnstt-client"
+    GOTOOLCHAIN=auto go build \
+        -trimpath \
+        -ldflags="-s -w" \
+        -o "$TMP/dnstt-client" .
+) || die "Build DNSTT Client gagal."
+
+[[ -s "$TMP/dnstt-client" ]] ||
+    die "Binary client tidak terbentuk."
+
+# ==========================================================
+# VERIFY BINARY
+# ==========================================================
+
+for BIN in dnstt-server dnstt-client; do
+    [[ -x "$TMP/$BIN" || -f "$TMP/$BIN" ]] ||
+        die "Binary $BIN tidak tersedia."
+
+    chmod 755 "$TMP/$BIN"
+
+    "$TMP/$BIN" -h >"$TMP/$BIN.help" 2>&1 || true
+
+    grep -q -- "-pubkey-file" "$TMP/$BIN.help" ||
+        die "$BIN tidak mendukung pubkey-file."
+done
+
+grep -q -- "-gen-key" "$TMP/dnstt-server.help" ||
+    die "DNSTT Server tidak mendukung generate key."
+
+success "DNSTT Server dan Client berhasil dibangun."
+
+# ==========================================================
+# INSTALL BINARIES
+# ==========================================================
+
+install -m 0755 "$TMP/dnstt-server" "$DIR/dnstt-server.new"
+install -m 0755 "$TMP/dnstt-client" "$DIR/dnstt-client.new"
+
+mv -f "$DIR/dnstt-server.new" "$DIR/dnstt-server"
+mv -f "$DIR/dnstt-client.new" "$DIR/dnstt-client"
+
+# ==========================================================
+# GENERATE / PRESERVE KEYPAIR
+# ==========================================================
+
+info "Memeriksa pasangan key..."
+
+if [[ -s "$DIR/server.key" && -s "$DIR/server.pub" ]]; then
+    success "Keypair lama dipertahankan."
+
+elif [[ ! -e "$DIR/server.key" && ! -e "$DIR/server.pub" ]]; then
+
+    info "Membuat private key dan public key..."
+
+    "$DIR/dnstt-server" \
+        -gen-key \
+        -privkey-file "$TMP/server.key" \
+        -pubkey-file "$TMP/server.pub" ||
+        die "Generate key gagal."
+
+    [[ -s "$TMP/server.key" && -s "$TMP/server.pub" ]] ||
+        die "Keypair tidak lengkap."
+
+    install -m 0600 "$TMP/server.key" "$DIR/server.key"
+    install -m 0644 "$TMP/server.pub" "$DIR/server.pub"
+
+    success "Keypair baru berhasil dibuat."
+
+else
+    die "Keypair lama tidak lengkap. Periksa backup sebelum memperbaiki."
 fi
 
+chmod 600 "$DIR/server.key"
+chmod 644 "$DIR/server.pub"
+
+# ==========================================================
+# DOWNLOAD SYSTEMD TEMPLATES FROM RIPZZ REPOSITORY
+# ==========================================================
+
+info "Mengunduh server.service dan client.service..."
+
+curl -fLsS --retry 3 "$REPOS/server" \
+    -o "$TMP/server.service" ||
+    die "Download server.service gagal."
+
+curl -fLsS --retry 3 "$REPOS/client" \
+    -o "$TMP/client.service" ||
+    die "Download client.service gagal."
+
+for UNIT in "$TMP/server.service" "$TMP/client.service"; do
+    [[ -s "$UNIT" ]] || die "File service kosong."
+
+    for SECTION in Unit Service; do
+        grep -q "^\[$SECTION\]" "$UNIT" ||
+            die "Bagian [$SECTION] tidak ditemukan."
+    done
+
+    grep -q '^ExecStart=' "$UNIT" ||
+        die "ExecStart tidak ditemukan."
+done
+
+# ==========================================================
+# SYNCHRONIZE SERVER SERVICE
+# ==========================================================
+
+info "Menyesuaikan server.service..."
+
+sed -i \
+    -e "s|xxxx|$TUNNEL_DOMAIN|g" \
+    -E "s|-udp[[:space:]]+:[0-9]+|-udp :$DNSTT_PORT|g" \
+    "$TMP/server.service"
+
+# ==========================================================
+# SYNCHRONIZE CLIENT SERVICE
+# ==========================================================
+
+info "Menyesuaikan client.service..."
+
+sed -i \
+    -e "s|IPSERVER|$NS_DOMAIN|g" \
+    -e "s|xxxx|$TUNNEL_DOMAIN|g" \
+    "$TMP/client.service"
+
+# ==========================================================
+# VALIDATE SERVICES
+# ==========================================================
+
+grep -qF -- "-udp :$DNSTT_PORT" "$TMP/server.service" ||
+    die "Server UDP bukan 5300."
+
+grep -qF -- "127.0.0.1:$SSH_PORT" "$TMP/server.service" ||
+    die "SSH upstream bukan port 22."
+
+grep -qF -- "$TUNNEL_DOMAIN" "$TMP/server.service" ||
+    die "Tunnel domain server salah."
+
+grep -qF -- "-udp $NS_DOMAIN:$DNS_PORT" "$TMP/client.service" ||
+    die "Endpoint DNS client salah."
+
+grep -qF -- "127.0.0.1:$CLIENT_PORT" "$TMP/client.service" ||
+    die "Port lokal client bukan 2222."
+
+grep -qF -- "$TUNNEL_DOMAIN" "$TMP/client.service" ||
+    die "Tunnel domain client salah."
+
+if grep -Eq 'xxxx|IPSERVER' "$TMP/server.service" "$TMP/client.service"; then
+    die "Masih ada placeholder yang belum diganti."
+fi
+
+success "Konfigurasi service valid."
+
+# ==========================================================
+# SAVE DOMAIN
+# ==========================================================
+
+printf '%s\n' "$NS_DOMAIN" > "$DOMAIN_FILE"
+printf '%s\n' "$TUNNEL_DOMAIN" > "$DIR/domain"
+
+chmod 644 "$DOMAIN_FILE" "$DIR/domain"
+
+# ==========================================================
+# INSTALL SYSTEMD FILES
+# ==========================================================
+
+install -m 0644 "$TMP/server.service" "$SERVER_UNIT"
+install -m 0644 "$TMP/client.service" "$CLIENT_TEMPLATE"
+
+# Client template tidak dijalankan di VPS.
+systemctl disable --now client.service 2>/dev/null || true
+
+# ==========================================================
+# CONFIGURE IPTABLES
+# ==========================================================
+
+info "Mengatur firewall UDP..."
+
+if ! iptables -C INPUT \
+    -p udp --dport "$DNSTT_PORT" -j ACCEPT 2>/dev/null; then
+
+    iptables -I INPUT \
+        -p udp --dport "$DNSTT_PORT" -j ACCEPT ||
+        die "Gagal membuka UDP 5300."
+fi
+
+if ! iptables -t nat -C PREROUTING \
+    -p udp --dport "$DNS_PORT" \
+    -j REDIRECT --to-ports "$DNSTT_PORT" 2>/dev/null; then
+
+    iptables -t nat -I PREROUTING 1 \
+        -p udp --dport "$DNS_PORT" \
+        -j REDIRECT --to-ports "$DNSTT_PORT" ||
+        die "Gagal redirect UDP 53."
+fi
+
+if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save ||
+        die "Gagal menyimpan aturan firewall."
+fi
+
+success "Firewall berhasil dikonfigurasi."
+
+# ==========================================================
+# SYSTEMD VALIDATION
+# ==========================================================
+
+systemd-analyze verify "$SERVER_UNIT" ||
+    die "server.service tidak valid."
+
+systemd-analyze verify "$CLIENT_TEMPLATE" ||
+    die "client.service tidak valid."
+
+systemctl daemon-reload ||
+    die "Gagal daemon-reload."
+
+# ==========================================================
+# START DNSTT SERVER
+# ==========================================================
+
+info "Mengaktifkan DNSTT Server..."
+
+systemctl enable server.service ||
+    die "Gagal enable server.service."
+
 if ! systemctl restart server.service; then
-    journalctl -u server.service -n 50 --no-pager
-    die "Gagal menjalankan DNSTT Server."
+    journalctl -u server.service -n 40 --no-pager
+    die "DNSTT Server gagal dijalankan."
 fi
 
 sleep 3
 
 if ! systemctl is-active --quiet server.service; then
-    journalctl -u server.service -n 50 --no-pager
-    die "DNSTT Server gagal aktif."
+    journalctl -u server.service -n 40 --no-pager
+    die "DNSTT Server tidak aktif."
 fi
-
-success "DNSTT Server berhasil aktif."
 
 # ==========================================================
 # CHECK UDP LISTENER
 # ==========================================================
 
-info "Memeriksa UDP listener..."
+if ! ss -H -lun |
+    awk -v p=":$DNSTT_PORT" '$5 ~ (p "$") {found=1} END {exit !found}'; then
 
-if ! ss -H -lunp |
-    awk -v p=":${SERVER_UDP_PORT}" '
-        $4 ~ (p "$") {found=1}
-        END {exit !found}
-    '; then
-
-    journalctl -u server.service -n 30 --no-pager
-    die "UDP listener ${SERVER_UDP_PORT} tidak ditemukan."
+    journalctl -u server.service -n 40 --no-pager
+    die "UDP 5300 tidak ditemukan."
 fi
-
-success "DNSTT mendengarkan pada UDP ${SERVER_UDP_PORT}."
 
 # ==========================================================
 # FINAL REPORT
 # ==========================================================
 
-echo
-echo "=================================================="
-echo "          RIPZZ STORE - SLOWDNS"
-echo "=================================================="
-echo
-echo "VERSION          : ${VERSION_TAG}"
-echo "ARCHITECTURE     : ${DNSTT_ARCH}"
-echo "DOMAIN           : ${NS_DOMAIN}"
-echo "PUBLIC IP        : ${PUBLIC_IP}"
-echo
-echo "PUBLIC DNS PORT  : UDP ${PUBLIC_DNS_PORT}"
-echo "SERVER UDP PORT  : UDP ${SERVER_UDP_PORT}"
-echo "SSH UPSTREAM     : 127.0.0.1:${SSH_PORT}"
-echo
-echo "SERVER BINARY    : ${INSTALL_DIR}/dnstt-server"
-echo "CLIENT BINARY    : ${INSTALL_DIR}/dnstt-client"
-echo "PRIVATE KEY      : ${INSTALL_DIR}/server.key"
-echo "PUBLIC KEY       : ${INSTALL_DIR}/server.pub"
-echo
-echo "SERVER UNIT      : ${SERVER_UNIT}"
-echo "CLIENT TEMPLATE  : ${CLIENT_TEMPLATE}"
-echo "DOMAIN FILE      : ${DOMAIN_FILE}"
-echo "BACKUP           : ${BACKUP_DIR}"
-echo
-echo "SERVER STATUS    : $(systemctl is-active server.service)"
-echo "CLIENT STATUS    : TEMPLATE ONLY"
-echo
-echo "=================================================="
-echo "          CLIENT CONFIGURATION"
-echo "=================================================="
-echo
+clear
 
+echo "=================================================="
+echo "         RIPZZ STORE SLOWDNS BERHASIL"
+echo "=================================================="
+echo
+echo "Version          : $VERSION"
+echo "Architecture     : $GOARCH"
+echo
+echo "Nameserver       : $NS_DOMAIN"
+echo "Tunnel Domain    : $TUNNEL_DOMAIN"
+echo
+echo "Public DNS       : UDP 53"
+echo "DNSTT Server     : UDP 5300"
+echo "SSH Upstream     : 127.0.0.1:22"
+echo
+echo "SERVER FILES"
+echo "--------------------------------------------------"
+echo "$DIR/dnstt-server"
+echo "$DIR/server.key"
+echo "$DIR/server.pub"
+echo "$SERVER_UNIT"
+echo
+echo "CLIENT FILES"
+echo "--------------------------------------------------"
+echo "$DIR/dnstt-client"
+echo "$CLIENT_TEMPLATE"
+echo
+echo "DOMAIN FILE     : $DOMAIN_FILE"
+echo "BACKUP          : $BACKUP"
+echo
+echo "SERVER STATUS   : $(systemctl is-active server.service)"
+echo
+echo "=================================================="
+echo "             PUBLIC KEY CLIENT"
+echo "=================================================="
+cat "$DIR/server.pub"
+echo
+echo "=================================================="
+echo "CLIENT SERVICE TEMPLATE"
+echo "=================================================="
 cat "$CLIENT_TEMPLATE"
-
 echo
 echo "=================================================="
-echo "             CATATAN PENTING"
+echo "PERINTAH PEMERIKSAAN"
 echo "=================================================="
-echo
-echo "1. Client dijalankan pada perangkat pengguna."
-echo "2. Jangan jalankan client.service pada VPS server."
-echo "3. Salin dnstt-client dan server.pub ke perangkat client."
-echo "4. Jangan pernah menyalin server.key ke perangkat client."
-echo "5. Client menghubungi IP publik VPS melalui UDP 53."
-echo "6. Server menerima DNSTT pada UDP 5300."
-echo "7. SSH upstream tetap menggunakan port 22."
-echo "8. Pastikan domain sudah didelegasikan dengan benar."
-echo "9. Pastikan UDP 53 diteruskan dari jaringan/provider ke VPS."
-echo
-echo "Periksa server:"
 echo "systemctl status server.service"
 echo "journalctl -u server.service -f"
+echo "ss -lunp | grep 5300"
+echo "dig +trace $TUNNEL_DOMAIN"
 echo
-echo "Periksa DNS delegation:"
-echo "dig +trace NS ${NS_DOMAIN}"
+echo "Private key jangan diberikan kepada client."
+echo "Client cukup menggunakan server.pub."
 echo
-echo "=================================================="
-
-success "INSTALASI RIPZZ STORE SLOWDNS SELESAI."
-echo
+success "INSTALASI SELESAI."
