@@ -203,22 +203,110 @@ setup_dnstt() {
     # Pertahankan konfigurasi iptables yang sudah kamu gunakan
     # pada bagian ini.
 
-    # [6/8] Systemd service
-    echo "[*] [6/8] Membuat service systemd..."
+    
+# [6/8] Systemd service
+echo "[*] [6/8] Mengunduh dan memasang service DNSTT..."
 
-    wget -q -O /etc/systemd/system/client.service \
-        "${REPOS}Fls/client"
+SERVICE_DIR="/etc/systemd/system"
 
-    wget -q -O /etc/systemd/system/server.service \
-        "${REPOS}Fls/server"
+SERVER_URL="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Fls/server"
+CLIENT_URL="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Fls/client"
 
-    sed -i "s/xxxx/$NS_DOMAIN/g" \
-        /etc/systemd/system/client.service
+SERVER_FILE="${SERVICE_DIR}/server.service"
+CLIENT_FILE="${SERVICE_DIR}/client.service"
 
-    sed -i "s/xxxx/$NS_DOMAIN/g" \
-        /etc/systemd/system/server.service
+mkdir -p "$SERVICE_DIR"
 
-    systemctl daemon-reload
+# Unduh SERVER
+echo "[*] Mengunduh Fls/server..."
+
+if ! wget -q --show-progress \
+    --tries=5 \
+    --timeout=30 \
+    --waitretry=3 \
+    -O "${SERVER_FILE}.tmp" \
+    "$SERVER_URL"; then
+
+    echo "[ERROR] Gagal mengunduh server.service!"
+    rm -f "${SERVER_FILE}.tmp"
+    return 1
+fi
+
+# Unduh CLIENT
+echo "[*] Mengunduh Fls/client..."
+
+if ! wget -q --show-progress \
+    --tries=5 \
+    --timeout=30 \
+    --waitretry=3 \
+    -O "${CLIENT_FILE}.tmp" \
+    "$CLIENT_URL"; then
+
+    echo "[ERROR] Gagal mengunduh client.service!"
+    rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+    return 1
+fi
+
+# Periksa file hasil unduhan
+if [[ ! -s "${SERVER_FILE}.tmp" ]]; then
+    echo "[ERROR] File server.service kosong!"
+    rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+    return 1
+fi
+
+if [[ ! -s "${CLIENT_FILE}.tmp" ]]; then
+    echo "[ERROR] File client.service kosong!"
+    rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+    return 1
+fi
+
+# Pastikan file merupakan konfigurasi service yang benar
+if ! grep -q '^\[Service\]' "${SERVER_FILE}.tmp" ||
+   ! grep -q '^\[Service\]' "${CLIENT_FILE}.tmp"; then
+
+    echo "[ERROR] Isi file service tidak valid!"
+    rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+    return 1
+fi
+
+# Pastikan placeholder domain tersedia
+if ! grep -q 'xxxx' "${SERVER_FILE}.tmp" ||
+   ! grep -q 'xxxx' "${CLIENT_FILE}.tmp"; then
+
+    echo "[ERROR] Placeholder xxxx tidak ditemukan!"
+    rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+    return 1
+fi
+
+# Ganti placeholder dengan domain NS
+sed -i "s|xxxx|${NS_DOMAIN}|g" "${SERVER_FILE}.tmp"
+sed -i "s|xxxx|${NS_DOMAIN}|g" "${CLIENT_FILE}.tmp"
+
+# Pasang kedua service
+install -m 644 "${SERVER_FILE}.tmp" "$SERVER_FILE"
+install -m 644 "${CLIENT_FILE}.tmp" "$CLIENT_FILE"
+
+# Hapus file sementara
+rm -f "${SERVER_FILE}.tmp" "${CLIENT_FILE}.tmp"
+
+# Periksa hasil pemasangan
+if [[ ! -s "$SERVER_FILE" || ! -s "$CLIENT_FILE" ]]; then
+    echo "[ERROR] Pemasangan service gagal!"
+    return 1
+fi
+
+# Validasi konfigurasi systemd
+if ! systemd-analyze verify "$SERVER_FILE" "$CLIENT_FILE"; then
+    echo "[ERROR] Konfigurasi systemd tidak valid!"
+    return 1
+fi
+
+# Muat konfigurasi systemd
+systemctl daemon-reload
+
+echo "[OK] server.service berhasil diunduh."
+echo "[OK] client.service berhasil diunduh."
+echo "[OK] Kedua service berhasil dipasang."
 
     # [7/8] Menu SlowDNS
     echo "[*] [7/8] Memasang menu SlowDNS (slowdns-menu)..."
