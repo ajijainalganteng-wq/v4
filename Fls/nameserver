@@ -130,6 +130,91 @@ build_dnstt() {
     echo "[OK] DNSTT Server dan Client berhasil dibangun."
 }
 
+generate_dnstt_keys() {
+    local SLOWDNS_DIR="/etc/slowdns"
+    local SERVER_BIN="${SLOWDNS_DIR}/dnstt-server"
+    local PRIVATE_KEY="${SLOWDNS_DIR}/server.key"
+    local PUBLIC_KEY="${SLOWDNS_DIR}/server.pub"
+    local TEMP_DIR
+
+    echo "[*] Memeriksa kunci DNSTT..."
+
+    mkdir -p "$SLOWDNS_DIR"
+
+    # Pastikan binary DNSTT tersedia
+    if [[ ! -x "$SERVER_BIN" ]]; then
+        echo "[ERROR] Binary dnstt-server tidak ditemukan!"
+        return 1
+    fi
+
+    # Jika kedua key tersedia, pertahankan agar akun lama tidak terganggu
+    if [[ -s "$PRIVATE_KEY" && -s "$PUBLIC_KEY" ]]; then
+        chmod 600 "$PRIVATE_KEY"
+        chmod 644 "$PUBLIC_KEY"
+
+        echo "[OK] Private key dan public key sudah tersedia."
+        return 0
+    fi
+
+    # Jika hanya salah satu key yang tersedia,
+    # buat ulang keduanya agar merupakan satu pasangan.
+    echo "[*] Key belum lengkap. Membuat pasangan key baru..."
+
+    TEMP_DIR=$(mktemp -d "${SLOWDNS_DIR}/.keygen.XXXXXX") || {
+        echo "[ERROR] Gagal membuat direktori sementara!"
+        return 1
+    }
+
+    # Hapus file sementara jika proses gagal
+    if ! "$SERVER_BIN" \
+        -gen-key \
+        -privkey-file "${TEMP_DIR}/server.key" \
+        -pubkey-file "${TEMP_DIR}/server.pub"; then
+
+        echo "[ERROR] Proses pembuatan key DNSTT gagal!"
+        rm -rf "$TEMP_DIR"
+        return 1
+    fi
+
+    # Pastikan kedua file benar-benar berhasil dibuat
+    if [[ ! -s "${TEMP_DIR}/server.key" || ! -s "${TEMP_DIR}/server.pub" ]]; then
+        echo "[ERROR] Private key atau public key tidak berhasil dibuat!"
+        rm -rf "$TEMP_DIR"
+        return 1
+    fi
+
+    # Atur permission sebelum dipindahkan
+    chmod 600 "${TEMP_DIR}/server.key"
+    chmod 644 "${TEMP_DIR}/server.pub"
+
+    # Pasang kedua key ke direktori SlowDNS
+    if ! mv -f "${TEMP_DIR}/server.key" "$PRIVATE_KEY"; then
+        echo "[ERROR] Gagal memasang private key!"
+        rm -rf "$TEMP_DIR"
+        return 1
+    fi
+
+    if ! mv -f "${TEMP_DIR}/server.pub" "$PUBLIC_KEY"; then
+        echo "[ERROR] Gagal memasang public key!"
+        rm -rf "$TEMP_DIR"
+        return 1
+    fi
+
+    rm -rf "$TEMP_DIR"
+
+    # Validasi akhir
+    if [[ ! -s "$PRIVATE_KEY" || ! -s "$PUBLIC_KEY" ]]; then
+        echo "[ERROR] Validasi key gagal!"
+        return 1
+    fi
+
+    chmod 600 "$PRIVATE_KEY"
+    chmod 644 "$PUBLIC_KEY"
+
+    echo "[OK] Private key berhasil dibuat: $PRIVATE_KEY"
+    echo "[OK] Public key berhasil dibuat : $PUBLIC_KEY"
+}
+
 setup_dnstt() {
     mkdir -p /etc/slowdns
     cd /etc/slowdns
@@ -141,23 +226,13 @@ setup_dnstt() {
     # [3/8] Build DNSTT
     echo "[*] [3/8] Mengunduh dan membangun dnstt-server..."
     build_dnstt
-
+   
     # [4/8] Generate key
-    echo "[*] [4/8] Menyiapkan kunci server..."
+    echo "[*] [4/8] Membuat private key dan public key DNSTT..."
 
-    if [[ ! -s server.key || ! -s server.pub ]]; then
-        ./dnstt-server \
-            -gen-key \
-            -privkey-file server.key \
-            -pubkey-file server.pub
+    generate_dnstt_keys
 
-        echo "Kunci baru dibuat."
-    else
-        echo "Kunci server sebelumnya masih tersedia."
-    fi
-
-    chmod 600 server.key
-    chmod 644 server.pub
+    echo "[OK] Pasangan key DNSTT berhasil disiapkan."
  
     # [5/8] Firewall UDP 53 -> 5300
     echo "[*] [5/8] Mengatur firewall (UDP 53 -> 5300)..."
@@ -313,21 +388,46 @@ echo "[OK] Kedua service berhasil dipasang."
 
     # Pertahankan kode pemasangan menu milikmu di sini.
 
-    # [8/8] Pemeriksaan
-    echo "[*] [8/8] Memeriksa hasil instalasi..."
+    
+# [8/8] Pemeriksaan
+echo "[*] [8/8] Memeriksa hasil instalasi..."
 
-    /etc/slowdns/dnstt-server -gen-key \
-        -privkey-file /tmp/dnstt-test.key \
-        -pubkey-file /tmp/dnstt-test.pub
+# Periksa binary
+if [[ ! -x /etc/slowdns/dnstt-server ]]; then
+    echo "[ERROR] DNSTT Server tidak ditemukan!"
+    return 1
+fi
 
-    rm -f /tmp/dnstt-test.key /tmp/dnstt-test.pub
+if [[ ! -x /etc/slowdns/dnstt-client ]]; then
+    echo "[ERROR] DNSTT Client tidak ditemukan!"
+    return 1
+fi
 
-    echo
-    echo "[OK] Instalasi komponen SlowDNS selesai."
-    echo "Go       : $(go version)"
-    echo "Server   : /etc/slowdns/dnstt-server"
-    echo "Client   : /etc/slowdns/dnstt-client"
-    echo "Domain NS: $NS_DOMAIN"
+# Periksa pasangan key
+if [[ ! -s /etc/slowdns/server.key ]]; then
+    echo "[ERROR] Private key tidak ditemukan!"
+    return 1
+fi
+
+if [[ ! -s /etc/slowdns/server.pub ]]; then
+    echo "[ERROR] Public key tidak ditemukan!"
+    return 1
+fi
+
+chmod 600 /etc/slowdns/server.key
+chmod 644 /etc/slowdns/server.pub
+
+echo
+echo "=========================================="
+echo "       SLOWDNS BERHASIL DISIAPKAN"
+echo "=========================================="
+echo "Go          : $(go version)"
+echo "Server      : /etc/slowdns/dnstt-server"
+echo "Client      : /etc/slowdns/dnstt-client"
+echo "Private Key : /etc/slowdns/server.key"
+echo "Public Key  : /etc/slowdns/server.pub"
+echo "Domain NS   : $NS_DOMAIN"
+echo "=========================================="
 }
 echo "[*] [1/8] Mengatur domain NS Cloudflare..."
 ns_domain_cloudflare
