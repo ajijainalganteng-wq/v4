@@ -1150,7 +1150,8 @@ cat > /etc/systemd/system/rc-local.service <<'EOF'
 [Unit]
 Description=/etc/rc.local Compatibility
 ConditionFileIsExecutable=/etc/rc.local
-After=network.target
+After=network.target netfilter-persistent.service
+Wants=netfilter-persistent.service
 
 [Service]
 Type=oneshot
@@ -1163,15 +1164,11 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF
-echo "/bin/false" >>/etc/shells
-echo "/usr/sbin/nologin" >>/etc/shells
 
 cat > /etc/rc.local <<'EOF'
 #!/bin/bash
 
 # Pastikan iptables tersedia
-IPTABLES="/usr/sbin/iptables"
-
 if ! command -v iptables >/dev/null 2>&1; then
     echo "ERROR: iptables tidak ditemukan."
     exit 1
@@ -1180,12 +1177,12 @@ fi
 IPTABLES=$(command -v iptables)
 
 # Izinkan UDP port 5300
-$IPTABLES -C INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null ||
-$IPTABLES -I INPUT -p udp --dport 5300 -j ACCEPT
+$IPTABLES -w -C INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null ||
+$IPTABLES -w -I INPUT -p udp --dport 5300 -j ACCEPT
 
 # Redirect DNS UDP port 53 ke port 5300
-$IPTABLES -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null ||
-$IPTABLES -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300
+$IPTABLES -w -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null ||
+$IPTABLES -w -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300
 
 exit 0
 EOF
