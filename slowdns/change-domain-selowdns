@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPO="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Fls"
+SLOWDNS_DIR="/etc/slowdns"
+UNIT_DIR="/etc/systemd/system"
+DOMAIN_FILE="/etc/xray/dns"
+fail(){ echo "[ERROR] $*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || fail "Jalankan sebagai root."
+[[ -x "$SLOWDNS_DIR/dnstt-server" ]] || fail "DNSTT server belum terpasang. Jalankan installer SlowDNS terlebih dahulu."
+[[ -s "$SLOWDNS_DIR/server.key" && -s "$SLOWDNS_DIR/server.pub" ]] || fail "Pasangan key server tidak lengkap."
+
+OLD_DOMAIN=""
+[[ -s "$DOMAIN_FILE" ]] && OLD_DOMAIN="$(head -n1 "$DOMAIN_FILE" | tr -d '\r\n')"
+echo "Domain sekarang: ${OLD_DOMAIN:-belum disetel}"
+read -r -p "Masukkan domain zona tunnel baru: " NEW_DOMAIN
+NEW_DOMAIN="${NEW_DOMAIN,,}"
+[[ -n "$NEW_DOMAIN" ]] || fail "Domain baru tidak boleh kosong."
+[[ ${#NEW_DOMAIN} -le 253 && "$NEW_DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || fail "Format domain tidak valid."
+
+TMP_DIR="$(mktemp -d)"
+cleanup(){ rm -rf "$TMP_DIR"; }
+trap cleanup EXIT
+curl -fLsS --retry 5 --retry-delay 2 "$REPO/server" -o "$TMP_DIR/server.service" || fail "Gagal mengunduh Fls/server."
+curl -fLsS --retry 5 --retry-delay 2 "$REPO/client" -o "$TMP_DIR/client.service" || fail "Gagal mengunduh Fls/client."
+grep -q '^\[Service\]' "$TMP_DIR/server.service" && grep -q 'xxxx' "$TMP_DIR/server.service" && grep -q -- '-udp :5300' "$TMP_DIR/server.service" && grep -q '127.0.0.1:22' "$TMP_DIR/server.service" || fail "Template server tidak valid."
+grep -q '^\[Service\]' "$TMP_DIR/client.service" && grep -q 'xxxx' "$TMP_DIR/client.service" || fail "Template client tidak valid."
+sed "s/xxxx/${NEW_DOMAIN}/g" "$TMP_DIR/server.service" > "$TMP_DIR/server.rendered.service"
+sed "s/xxxx/${NEW_DOMAIN}/g" "$TMP_DIR/client.service" > "$TMP_DIR/client.rendered.service"
+systemd-analyze verify "$TMP_DIR/server.rendered.service" "$TMP_DIR/client.rendered.service" || fail "Validasi systemd gagal."
+
+# Simpan konfigurasi lama untuk rollback.
+[[ -e "$UNIT_DIR/server.service" ]] && cp -a "$UNIT_DIR/server.service" "$TMP_DIR/server.old" || fail "server.service lama tidak ditemukan."
+[[ -e "$UNIT_DIR/client.service" ]] && cp -a "$UNIT_DIR/client.service" "$TMP_DIR/client.old" || fail "client.service lama tidak ditemukan."
+[[ -e "$DOMAIN_FILE" ]] && cp -a "$DOMAIN_FILE" "$TMP_DIR/domain.old" || :
+
+install -m 644 "$TMP_DIR/server.rendered.service" "$UNIT_DIR/server.service"
+install -m 644 "$TMP_DIR/client.rendered.service" "$UNIT_DIR/client.service"
+mkdir -p "$(dirname "$DOMAIN_FILE")"
+printf '%s\n' "$NEW_DOMAIN" > "$TMP_DIR/domain.new"
+install -m 644 "$TMP_DIR/domain.new" "$DOMAIN_FILE"
+systemctl daemon-reload
+if ! systemctl restart server.service || ! systemctl is-active --quiet server.service; then
+    echo "[ERROR] Server gagal setelah domain diganti. Mengembalikan konfigurasi sebelumnya..." >&2
+    cp -a "$TMP_DIR/server.old" "$UNIT_DIR/server.service"
+    cp -a "$TMP_DIR/client.old" "$UNIT_DIR/client.service"
+    if [[ -e "$TMP_DIR/domain.old" ]]; then cp -a "$TMP_DIR/domain.old" "$DOMAIN_FILE"; else rm -f "$DOMAIN_FILE"; fi
+    systemctl daemon-reload
+    systemctl restart server.service >/dev/null 2>&1 || true
+    fail "Perubahan dibatalkan. Periksa journalctl -u server.service."
+fi
+chmod 600 "$SLOWDNS_DIR/server.key"
+chmod 644 "$SLOWDNS_DIR/server.pub"
+echo "[OK] Domain berhasil diganti: $NEW_DOMAIN"
+echo "[OK] Private key dan public key lama tetap dipertahankan."
+echo "Status: systemctl status server.service"
