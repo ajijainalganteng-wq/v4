@@ -625,22 +625,11 @@ print_success "files Quota Service"
 function ssh_slow(){
 clear
 print_install "Memasang modul SlowDNS Server"
-local slowdns_installer="/tmp/install-slowdns"
-if ! curl -fLsS --retry 3 --retry-delay 2 "${REPO}slowdns/install-slowdns" -o "$slowdns_installer"; then
-    echo -e "${RED}Gagal mengunduh installer SlowDNS dari repository.${FONT}"
-    rm -f "$slowdns_installer"
-    return 1
-fi
-chmod 700 "$slowdns_installer"
-bash "$slowdns_installer" 2>&1 | tee /root/install.log
-local slowdns_status=${PIPESTATUS[0]}
-rm -f "$slowdns_installer"
-if [[ $slowdns_status -ne 0 ]]; then
-    echo -e "${RED}Instalasi SlowDNS gagal. Periksa /root/install.log${FONT}"
-    return "$slowdns_status"
-fi
+wget -q -O /tmp/nameserver "${REPO}Fls/nameserver" >/dev/null 2>&1
+chmod +x /tmp/nameserver
+bash /tmp/nameserver | tee /root/install.log
 clear
-print_success "Proses SlowDNS selesai (atau dilewati jika domain dikosongkan)"
+print_success "SlowDNS"
 }
 clear
 function ins_SSHD(){
