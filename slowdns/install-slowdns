@@ -6,12 +6,22 @@ SLOWDNS_REPO="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/slow
 SLOWDNS_DIR="/etc/slowdns"
 UNIT_DIR="/etc/systemd/system"
 DOMAIN_FILE="/etc/xray/dns"
-GO_VERSION="1.24.4"
-DNSTT_VERSION="v1.20260501.0"
+SERVER_UNIT="server.service"
+CLIENT_UNIT="client.service"
+
+# Versi bisa di-override: GO_VERSION=1.25.5 DNSTT_VERSION=v1.20260501.0 bash install.sh
+# Cek versi Go terbaru di https://go.dev/dl/
+GO_VERSION="${GO_VERSION:-1.25.5}"
+DNSTT_VERSION="${DNSTT_VERSION:-v1.20260501.0}"
+DNSTT_MODULE="www.bamsoftware.com/git/dnstt.git"
+DNSTT_GIT="https://www.bamsoftware.com/git/dnstt.git"
 
 fail(){ echo "[ERROR] $*" >&2; exit 1; }
+warn(){ echo "[WARN] $*" >&2; }
 log(){ echo "[*] $*"; }
 ok(){ echo "[OK] $*"; }
+
+trap 'echo "[ERROR] Script berhenti di baris $LINENO." >&2' ERR
 
 validate_domain(){
     local d="${1,,}"
@@ -22,7 +32,24 @@ validate_domain(){
 [[ $EUID -eq 0 ]] || fail "Jalankan sebagai root."
 command -v apt-get >/dev/null 2>&1 || fail "Script ini membutuhkan Ubuntu/Debian."
 
-read -r -p "Masukkan domain zona tunnel SlowDNS (kosong = lewati): " NS_DOMAIN
+# Satu folder kerja sementara, dibersihkan otomatis saat script selesai/gagal.
+WORK="$(mktemp -d /tmp/ripzz-slowdns.XXXXXX)"
+cleanup(){ rm -rf "${WORK:-}"; }
+trap cleanup EXIT
+
+# ---------- Input domain ----------
+# Bisa lewat env: NS_DOMAIN=tunnel.example.com bash install.sh
+# Tetap berfungsi saat dijalankan lewat "curl ... | bash" (baca dari /dev/tty).
+NS_DOMAIN="${NS_DOMAIN:-}"
+if [[ -z "$NS_DOMAIN" ]]; then
+    if [[ -t 0 ]]; then
+        read -r -p "Masukkan domain zona tunnel SlowDNS (kosong = lewati): " NS_DOMAIN
+    elif [[ -r /dev/tty ]]; then
+        read -r -p "Masukkan domain zona tunnel SlowDNS (kosong = lewati): " NS_DOMAIN </dev/tty
+    else
+        fail "Tidak ada terminal interaktif. Jalankan dengan: NS_DOMAIN=tunnel.example.com bash $0"
+    fi
+fi
 NS_DOMAIN="${NS_DOMAIN,,}"
 if [[ -z "$NS_DOMAIN" ]]; then
     echo "[INFO] Domain tidak diisi. Instalasi SlowDNS dilewati tanpa mengubah konfigurasi yang ada."
@@ -30,35 +57,52 @@ if [[ -z "$NS_DOMAIN" ]]; then
 fi
 validate_domain "$NS_DOMAIN" || fail "Format domain tidak valid. Contoh: tunnel.example.com"
 
+# ---------- Dependensi ----------
 export DEBIAN_FRONTEND=noninteractive
 log "Memasang dependensi..."
+echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections 2>/dev/null || true
+echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections 2>/dev/null || true
 apt-get update -y
 apt-get install -y ca-certificates curl wget tar git iptables iptables-persistent iproute2
 ok "Dependensi siap."
 
+# ---------- Go ----------
 log "Memeriksa Go ${GO_VERSION}..."
 case "$(dpkg --print-architecture)" in
     amd64) GO_ARCH="amd64" ;;
     arm64) GO_ARCH="arm64" ;;
     *) fail "Arsitektur hanya mendukung amd64 dan arm64." ;;
 esac
-if [[ -x /usr/local/go/bin/go ]] && /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+
+if [[ -x /usr/local/go/bin/go ]] && /usr/local/go/bin/go version | grep -q "go${GO_VERSION} "; then
     ok "Go ${GO_VERSION} sudah tersedia."
 else
-    GO_ARCHIVE="$(mktemp /tmp/ripzz-go.XXXXXX.tar.gz)"
-    GO_EXTRACT="$(mktemp -d /tmp/ripzz-go.XXXXXX)"
-    trap 'rm -f "${GO_ARCHIVE:-}"; rm -rf "${GO_EXTRACT:-}"' EXIT
-    curl -fL --retry 3 --retry-delay 2 "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -o "$GO_ARCHIVE"
+    GO_ARCHIVE="$WORK/go.tar.gz"
+    GO_EXTRACT="$WORK/go-extract"
+    mkdir -p "$GO_EXTRACT"
+    curl -fL --retry 3 --retry-delay 2 \
+        "https://go.dev/dl/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz" -o "$GO_ARCHIVE" \
+        || fail "Gagal mengunduh Go ${GO_VERSION}. Periksa nomor versi di https://go.dev/dl/"
+
+    # Verifikasi checksum SHA256 jika tersedia.
+    if GO_SUM="$(curl -fsSL --retry 3 \
+        "https://dl.google.com/go/go${GO_VERSION}.linux-${GO_ARCH}.tar.gz.sha256" 2>/dev/null)" \
+        && [[ "${GO_SUM%%[[:space:]]*}" =~ ^[a-f0-9]{64}$ ]]; then
+        echo "${GO_SUM%%[[:space:]]*}  $GO_ARCHIVE" | sha256sum -c - >/dev/null \
+            || fail "Checksum arsip Go tidak cocok."
+        ok "Checksum Go valid."
+    else
+        warn "Checksum Go tidak bisa diambil; verifikasi dilewati."
+    fi
+
     tar -C "$GO_EXTRACT" -xzf "$GO_ARCHIVE"
     [[ -x "$GO_EXTRACT/go/bin/go" ]] || fail "Arsip Go tidak valid."
     if [[ -d /usr/local/go ]]; then
         mv /usr/local/go "/usr/local/go.backup.$(date +%Y%m%d%H%M%S)"
     fi
     mv "$GO_EXTRACT/go" /usr/local/go
-    rm -f "$GO_ARCHIVE"
-    rm -rf "$GO_EXTRACT"
-    trap - EXIT
 fi
+
 cat > /etc/profile.d/go.sh <<'PROFILE'
 export GOROOT=/usr/local/go
 export GOPATH=/root/go
@@ -67,25 +111,43 @@ PROFILE
 export GOROOT=/usr/local/go GOPATH=/root/go
 export PATH="/usr/local/go/bin:/root/go/bin:/usr/local/bin:$PATH"
 export GOTOOLCHAIN=local
-/usr/local/go/bin/go version | grep -q "go${GO_VERSION}" || fail "Verifikasi Go gagal."
+/usr/local/go/bin/go version | grep -q "go${GO_VERSION} " || fail "Verifikasi Go gagal."
 ok "$(/usr/local/go/bin/go version)"
 
+# ---------- Build DNSTT ----------
 log "Membangun DNSTT ${DNSTT_VERSION} dari upstream..."
 mkdir -p "$SLOWDNS_DIR" /usr/local/bin
-BUILD_DIR="$(mktemp -d /tmp/ripzz-dnstt.XXXXXX)"
-trap 'rm -rf "${BUILD_DIR:-}"' EXIT
-GOBIN="$BUILD_DIR" /usr/local/go/bin/go install "www.bamsoftware.com/git/dnstt.git/dnstt-server@${DNSTT_VERSION}"
-GOBIN="$BUILD_DIR" /usr/local/go/bin/go install "www.bamsoftware.com/git/dnstt.git/dnstt-client@${DNSTT_VERSION}"
-[[ -x "$BUILD_DIR/dnstt-server" ]] || fail "Build dnstt-server gagal."
-[[ -x "$BUILD_DIR/dnstt-client" ]] || fail "Build dnstt-client gagal."
-install -m 755 "$BUILD_DIR/dnstt-server" "$SLOWDNS_DIR/dnstt-server.new"
-install -m 755 "$BUILD_DIR/dnstt-client" "$SLOWDNS_DIR/dnstt-client.new"
+BIN_OUT="$WORK/bin"
+mkdir -p "$BIN_OUT"
+
+build_with_install(){
+    GOBIN="$BIN_OUT" go install "${DNSTT_MODULE}/dnstt-server@${DNSTT_VERSION}" &&
+    GOBIN="$BIN_OUT" go install "${DNSTT_MODULE}/dnstt-client@${DNSTT_VERSION}"
+}
+
+build_with_clone(){
+    local src="$WORK/dnstt-src"
+    rm -rf "$src"
+    git clone --quiet "$DNSTT_GIT" "$src" &&
+    git -C "$src" checkout --quiet "$DNSTT_VERSION" &&
+    (cd "$src/dnstt-server" && go build -o "$BIN_OUT/dnstt-server" .) &&
+    (cd "$src/dnstt-client" && go build -o "$BIN_OUT/dnstt-client" .)
+}
+
+if ! build_with_install; then
+    warn "go install gagal, mencoba clone penuh + checkout tag..."
+    build_with_clone || fail "Build DNSTT gagal. Periksa koneksi ke www.bamsoftware.com dan tag ${DNSTT_VERSION}."
+fi
+[[ -x "$BIN_OUT/dnstt-server" ]] || fail "Build dnstt-server gagal."
+[[ -x "$BIN_OUT/dnstt-client" ]] || fail "Build dnstt-client gagal."
+
+install -m 755 "$BIN_OUT/dnstt-server" "$SLOWDNS_DIR/dnstt-server.new"
+install -m 755 "$BIN_OUT/dnstt-client" "$SLOWDNS_DIR/dnstt-client.new"
 mv -f "$SLOWDNS_DIR/dnstt-server.new" "$SLOWDNS_DIR/dnstt-server"
 mv -f "$SLOWDNS_DIR/dnstt-client.new" "$SLOWDNS_DIR/dnstt-client"
-rm -rf "$BUILD_DIR"
-trap - EXIT
 ok "Binary DNSTT selesai dibuat."
 
+# ---------- Key ----------
 log "Memeriksa pasangan key..."
 if [[ -s "$SLOWDNS_DIR/server.key" && -s "$SLOWDNS_DIR/server.pub" ]]; then
     chmod 600 "$SLOWDNS_DIR/server.key"
@@ -95,35 +157,44 @@ else
     if [[ -e "$SLOWDNS_DIR/server.key" || -e "$SLOWDNS_DIR/server.pub" ]]; then
         fail "Ditemukan hanya salah satu file key. Pulihkan pasangan key yang benar sebelum melanjutkan; key tidak akan ditimpa otomatis."
     fi
-    TMP_KEY_DIR="$(mktemp -d "$SLOWDNS_DIR/.keygen.XXXXXX")"
-    trap 'rm -rf "${TMP_KEY_DIR:-}"' EXIT
-    "$SLOWDNS_DIR/dnstt-server" -gen-key -privkey-file "$TMP_KEY_DIR/server.key" -pubkey-file "$TMP_KEY_DIR/server.pub"
-    [[ -s "$TMP_KEY_DIR/server.key" && -s "$TMP_KEY_DIR/server.pub" ]] || fail "File key tidak lengkap."
-    install -m 600 "$TMP_KEY_DIR/server.key" "$SLOWDNS_DIR/server.key"
-    install -m 644 "$TMP_KEY_DIR/server.pub" "$SLOWDNS_DIR/server.pub"
-    rm -rf "$TMP_KEY_DIR"
-    trap - EXIT
+    KEY_DIR="$WORK/keygen"
+    mkdir -p "$KEY_DIR"
+    "$SLOWDNS_DIR/dnstt-server" -gen-key -privkey-file "$KEY_DIR/server.key" -pubkey-file "$KEY_DIR/server.pub"
+    [[ -s "$KEY_DIR/server.key" && -s "$KEY_DIR/server.pub" ]] || fail "File key tidak lengkap."
+    install -m 600 "$KEY_DIR/server.key" "$SLOWDNS_DIR/server.key"
+    install -m 644 "$KEY_DIR/server.pub" "$SLOWDNS_DIR/server.pub"
     ok "Key berhasil dibuat."
 fi
 
+# ---------- Unit service ----------
 log "Mengunduh dan memvalidasi unit service..."
 mkdir -p "$UNIT_DIR" "$(dirname "$DOMAIN_FILE")"
-SERVICE_TMP="$(mktemp -d /tmp/ripzz-units.XXXXXX)"
-SERVER_TMP="$SERVICE_TMP/server.service"; CLIENT_TMP="$SERVICE_TMP/client.service"
-trap 'rm -rf "${SERVICE_TMP:-}"' EXIT
+UNIT_WORK="$WORK/units"
+mkdir -p "$UNIT_WORK"
+SERVER_TMP="$UNIT_WORK/server.service"
+CLIENT_TMP="$UNIT_WORK/client.service"
 curl -fLsS --retry 5 --retry-delay 2 "$REPO/server" -o "$SERVER_TMP" || fail "Gagal mengunduh Fls/server."
 curl -fLsS --retry 5 --retry-delay 2 "$REPO/client" -o "$CLIENT_TMP" || fail "Gagal mengunduh Fls/client."
-grep -q '^\[Service\]' "$SERVER_TMP" && grep -q 'xxxx' "$SERVER_TMP" && grep -q -- '-udp :5300' "$SERVER_TMP" && grep -q '127.0.0.1:22' "$SERVER_TMP" || fail "Fls/server tidak sesuai template RIPZZ STORE."
-grep -q '^\[Service\]' "$CLIENT_TMP" && grep -q 'xxxx' "$CLIENT_TMP" && grep -q -- '-pubkey-file' "$CLIENT_TMP" || fail "Fls/client tidak sesuai template client."
-sed "s/xxxx/${NS_DOMAIN}/g" "$SERVER_TMP" > "$SERVICE_TMP/server.rendered.service"
-sed "s/xxxx/${NS_DOMAIN}/g" "$CLIENT_TMP" > "$SERVICE_TMP/client.rendered.service"
-systemd-analyze verify "$SERVICE_TMP/server.rendered.service" "$SERVICE_TMP/client.rendered.service" || fail "Validasi systemd gagal."
-# Backup unit dan domain untuk rollback jika server gagal start.
-[[ -e "$UNIT_DIR/server.service" ]] && cp -a "$UNIT_DIR/server.service" "$SERVICE_TMP/server.old" || :
-[[ -e "$UNIT_DIR/client.service" ]] && cp -a "$UNIT_DIR/client.service" "$SERVICE_TMP/client.old" || :
-[[ -e "$DOMAIN_FILE" ]] && cp -a "$DOMAIN_FILE" "$SERVICE_TMP/domain.old" || :
-install -m 644 "$SERVICE_TMP/server.rendered.service" "$UNIT_DIR/server.service"
-install -m 644 "$SERVICE_TMP/client.rendered.service" "$UNIT_DIR/client.service"
+
+grep -q '^\[Service\]' "$SERVER_TMP" && grep -q 'xxxx' "$SERVER_TMP" \
+    && grep -q -- '-udp :5300' "$SERVER_TMP" && grep -q '127.0.0.1:22' "$SERVER_TMP" \
+    || fail "Fls/server tidak sesuai template RIPZZ STORE."
+grep -q '^\[Service\]' "$CLIENT_TMP" && grep -q 'xxxx' "$CLIENT_TMP" && grep -q -- '-pubkey-file' "$CLIENT_TMP" \
+    || fail "Fls/client tidak sesuai template client."
+
+# Domain sudah tervalidasi regex, jadi aman dipakai di sed (hanya a-z 0-9 . -).
+sed "s/xxxx/${NS_DOMAIN}/g" "$SERVER_TMP" > "$UNIT_WORK/server.rendered.service"
+sed "s/xxxx/${NS_DOMAIN}/g" "$CLIENT_TMP" > "$UNIT_WORK/client.rendered.service"
+systemd-analyze verify "$UNIT_WORK/server.rendered.service" "$UNIT_WORK/client.rendered.service" \
+    || fail "Validasi systemd gagal."
+
+# Backup untuk rollback jika server gagal start.
+[[ -e "$UNIT_DIR/$SERVER_UNIT" ]] && cp -a "$UNIT_DIR/$SERVER_UNIT" "$UNIT_WORK/server.old" || :
+[[ -e "$UNIT_DIR/$CLIENT_UNIT" ]] && cp -a "$UNIT_DIR/$CLIENT_UNIT" "$UNIT_WORK/client.old" || :
+[[ -e "$DOMAIN_FILE" ]] && cp -a "$DOMAIN_FILE" "$UNIT_WORK/domain.old" || :
+
+install -m 644 "$UNIT_WORK/server.rendered.service" "$UNIT_DIR/$SERVER_UNIT"
+install -m 644 "$UNIT_WORK/client.rendered.service" "$UNIT_DIR/$CLIENT_UNIT"
 
 log "Menyimpan domain tunnel..."
 DOMAIN_TMP="$(mktemp "$(dirname "$DOMAIN_FILE")/.dns.XXXXXX")"
@@ -131,49 +202,73 @@ printf '%s\n' "$NS_DOMAIN" > "$DOMAIN_TMP"
 chmod 644 "$DOMAIN_TMP"
 mv -f "$DOMAIN_TMP" "$DOMAIN_FILE"
 
+# ---------- Firewall ----------
 log "Mengatur firewall UDP 53 ke 5300..."
 WAN_IF="$(ip -4 route show default 2>/dev/null | awk 'NR==1 {print $5}')"
 [[ -n "$WAN_IF" ]] || fail "Interface jaringan utama tidak terdeteksi."
-iptables -C INPUT -i "$WAN_IF" -p udp --dport 5300 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "$WAN_IF" -p udp --dport 5300 -j ACCEPT
-iptables -t nat -C PREROUTING -i "$WAN_IF" -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null || iptables -t nat -I PREROUTING 1 -i "$WAN_IF" -p udp --dport 53 -j REDIRECT --to-ports 5300
+
+iptables -C INPUT -i "$WAN_IF" -p udp --dport 5300 -j ACCEPT 2>/dev/null \
+    || iptables -I INPUT 1 -i "$WAN_IF" -p udp --dport 5300 -j ACCEPT
+iptables -t nat -C PREROUTING -i "$WAN_IF" -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null \
+    || iptables -t nat -I PREROUTING 1 -i "$WAN_IF" -p udp --dport 53 -j REDIRECT --to-ports 5300
+
+# IPv6 (opsional; dilewati jika server tidak punya rute IPv6 atau kernel tidak mendukung NAT6).
+if command -v ip6tables >/dev/null 2>&1 && [[ -n "$(ip -6 route show default 2>/dev/null)" ]]; then
+    WAN_IF6="$(ip -6 route show default 2>/dev/null | awk 'NR==1 {print $5}')"
+    {
+        ip6tables -C INPUT -i "$WAN_IF6" -p udp --dport 5300 -j ACCEPT 2>/dev/null \
+            || ip6tables -I INPUT 1 -i "$WAN_IF6" -p udp --dport 5300 -j ACCEPT
+        ip6tables -t nat -C PREROUTING -i "$WAN_IF6" -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null \
+            || ip6tables -t nat -I PREROUTING 1 -i "$WAN_IF6" -p udp --dport 53 -j REDIRECT --to-ports 5300
+    } || warn "Aturan IPv6 gagal dipasang; dilewati."
+fi
+
 netfilter-persistent save
 systemctl enable netfilter-persistent >/dev/null 2>&1 || true
 ok "Firewall disimpan. UDP 5300 tidak perlu dibuka pada firewall provider; izinkan UDP 53 publik."
 
+# ---------- Aktifkan service ----------
 log "Mengaktifkan server dan memastikan client tetap nonaktif..."
 systemctl daemon-reload
-systemctl disable --now client.service >/dev/null 2>&1 || true
-systemctl enable server.service
-if ! systemctl restart server.service; then
-    echo "[ERROR] Server gagal start. Mengembalikan konfigurasi sebelumnya..." >&2
-    if [[ -e "$SERVICE_TMP/server.old" ]]; then cp -a "$SERVICE_TMP/server.old" "$UNIT_DIR/server.service"; else rm -f "$UNIT_DIR/server.service"; fi
-    if [[ -e "$SERVICE_TMP/client.old" ]]; then cp -a "$SERVICE_TMP/client.old" "$UNIT_DIR/client.service"; else rm -f "$UNIT_DIR/client.service"; fi
-    if [[ -e "$SERVICE_TMP/domain.old" ]]; then cp -a "$SERVICE_TMP/domain.old" "$DOMAIN_FILE"; else rm -f "$DOMAIN_FILE"; fi
+systemctl disable --now "$CLIENT_UNIT" >/dev/null 2>&1 || true
+systemctl enable "$SERVER_UNIT"
+
+rollback(){
+    echo "[ERROR] Server gagal aktif. Mengembalikan konfigurasi sebelumnya..." >&2
+    if [[ -e "$UNIT_WORK/server.old" ]]; then cp -a "$UNIT_WORK/server.old" "$UNIT_DIR/$SERVER_UNIT"; else rm -f "$UNIT_DIR/$SERVER_UNIT"; fi
+    if [[ -e "$UNIT_WORK/client.old" ]]; then cp -a "$UNIT_WORK/client.old" "$UNIT_DIR/$CLIENT_UNIT"; else rm -f "$UNIT_DIR/$CLIENT_UNIT"; fi
+    if [[ -e "$UNIT_WORK/domain.old" ]]; then cp -a "$UNIT_WORK/domain.old" "$DOMAIN_FILE"; else rm -f "$DOMAIN_FILE"; fi
     systemctl daemon-reload
-    systemctl restart server.service >/dev/null 2>&1 || true
-    fail "server.service gagal aktif; konfigurasi sebelumnya dipulihkan jika tersedia."
-fi
+    systemctl restart "$SERVER_UNIT" >/dev/null 2>&1 || true
+    systemctl status "$SERVER_UNIT" --no-pager -l || true
+    journalctl -u "$SERVER_UNIT" -n 30 --no-pager || true
+    fail "$SERVER_UNIT gagal aktif; konfigurasi sebelumnya dipulihkan jika tersedia."
+}
+
+systemctl restart "$SERVER_UNIT" || rollback
 sleep 2
-if ! systemctl is-active --quiet server.service; then
-    systemctl status server.service --no-pager -l || true
-    journalctl -u server.service -n 30 --no-pager || true
-    fail "server.service gagal aktif. Periksa log di atas."
+systemctl is-active --quiet "$SERVER_UNIT" || rollback
+
+# Pastikan benar-benar listen di UDP 5300.
+if ! ss -H -lun 'sport = :5300' | grep -q .; then
+    warn "Service aktif tetapi UDP 5300 belum terlihat listen. Periksa: journalctl -u $SERVER_UNIT"
 fi
 ok "SlowDNS server aktif."
 
+# ---------- Helper ----------
 log "Memasang helper change-domain dan pemeriksaan..."
-HELPER_TMP="$(mktemp -d /tmp/ripzz-slowdns-helper.XXXXXX)"
-trap 'rm -rf "${HELPER_TMP:-}"' EXIT
-curl -fLsS --retry 5 --retry-delay 2 "$SLOWDNS_REPO/change-domain-selowdns" -o "$HELPER_TMP/change-domain-selowdns" || fail "Gagal mengunduh change-domain-selowdns."
-curl -fLsS --retry 5 --retry-delay 2 "$SLOWDNS_REPO/slowdns-check" -o "$HELPER_TMP/slowdns-check" || fail "Gagal mengunduh slowdns-check."
-head -n1 "$HELPER_TMP/change-domain-selowdns" | grep -q '^#!/usr/bin/env bash$' || fail "Helper change-domain tidak valid."
-head -n1 "$HELPER_TMP/slowdns-check" | grep -q '^#!/usr/bin/env bash$' || fail "Helper slowdns-check tidak valid."
-bash -n "$HELPER_TMP/change-domain-selowdns" || fail "Sintaks change-domain tidak valid."
-bash -n "$HELPER_TMP/slowdns-check" || fail "Sintaks slowdns-check tidak valid."
-install -m 755 "$HELPER_TMP/change-domain-selowdns" /usr/local/bin/change-domain-selowdns
-install -m 755 "$HELPER_TMP/slowdns-check" /usr/local/bin/slowdns-check
-rm -rf "$HELPER_TMP"
-trap - EXIT
+HELPER_DIR="$WORK/helper"
+mkdir -p "$HELPER_DIR"
+curl -fLsS --retry 5 --retry-delay 2 "$SLOWDNS_REPO/change-domain-selowdns" -o "$HELPER_DIR/change-domain-selowdns" \
+    || fail "Gagal mengunduh change-domain-selowdns."
+curl -fLsS --retry 5 --retry-delay 2 "$SLOWDNS_REPO/slowdns-check" -o "$HELPER_DIR/slowdns-check" \
+    || fail "Gagal mengunduh slowdns-check."
+head -n1 "$HELPER_DIR/change-domain-selowdns" | grep -q '^#!/usr/bin/env bash$' || fail "Helper change-domain tidak valid."
+head -n1 "$HELPER_DIR/slowdns-check" | grep -q '^#!/usr/bin/env bash$' || fail "Helper slowdns-check tidak valid."
+bash -n "$HELPER_DIR/change-domain-selowdns" || fail "Sintaks change-domain tidak valid."
+bash -n "$HELPER_DIR/slowdns-check" || fail "Sintaks slowdns-check tidak valid."
+install -m 755 "$HELPER_DIR/change-domain-selowdns" /usr/local/bin/change-domain-selowdns
+install -m 755 "$HELPER_DIR/slowdns-check" /usr/local/bin/slowdns-check
 ok "Helper tersedia di /usr/local/bin."
 
 echo
@@ -189,7 +284,7 @@ echo "Domain file   : $DOMAIN_FILE"
 echo "Server        : aktif"
 echo "Client        : terpasang, nonaktif"
 echo "========================================"
-echo "Status: systemctl status server.service"
-echo "Log   : journalctl -u server.service -f"
+echo "Status: systemctl status $SERVER_UNIT"
+echo "Log   : journalctl -u $SERVER_UNIT -f"
 echo "Cek   : slowdns-check"
 echo "Ganti : change-domain-selowdns"
