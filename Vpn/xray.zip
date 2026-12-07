@@ -921,6 +921,8 @@ systemctl enable --now cron
 systemctl enable --now haproxy
 systemctl enable --now netfilter-persistent
 systemctl enable --now ws
+systemctl enable --now client
+systemctl enable --now server
 systemctl enable --now fail2ban
 systemctl enable --now udp-custom
 systemctl enable --NOW noobzvpns
