@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 
-REPO_BASE="https://raw.githubusercontent.com/NevermoreSSH/VVV/main/slowdns"
+REPO_BASE="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
 INSTALL_DIR="/etc/slowdns"
 UNIT_FILE="/etc/systemd/system/server.service"
 DNS_FILE="/etc/xray/dns"
