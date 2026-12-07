@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/bash
 # RIPZZ STORE SlowDNS installer
 # Ubuntu 24.04 / Debian with systemd
 set -Eeuo pipefail
