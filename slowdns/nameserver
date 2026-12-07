@@ -1,65 +1,398 @@
-#!/bin/sh
-REPOS="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
-ns_domain_cloudflare() {
-	DOMAIN=$(cat /root/domain)
-	DOMAIN_PATH=$(cat /etc/xray/domain)
-	SUB=$(tr </dev/urandom -dc a-z0-9 | head -c6)
-	SUB_DOMAIN=${SUB}.$DOMAIN
-	NS_DOMAIN=ns-${DOMAIN}
-	CF_ID=ajijainalganteng@gmail.com
-        CF_KEY=507d5909dab363357fd089c9ff021e51
-	set -euo pipefail
-	IP=$(wget -qO- ipinfo.io/ip)
-	echo "Updating DNS NS for ${NS_DOMAIN}..."
-	ZONE=$(
-		curl -sLX GET "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" | jq -r .result[0].id
-	)
+#!/usr/bin/env bash
+# RIPZZ STORE SlowDNS installer
+# Ubuntu 24.04 / Debian with systemd
+set -Eeuo pipefail
+umask 077
 
-	RECORD=$(
-		curl -sLX GET "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?name=${NS_DOMAIN}" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" | jq -r .result[0].id
-	)
+REPO_BASE="https://raw.githubusercontent.com/NevermoreSSH/VVV/main/slowdns"
+INSTALL_DIR="/etc/slowdns"
+UNIT_FILE="/etc/systemd/system/server.service"
+DNS_FILE="/etc/xray/dns"
+ROOT_DOMAIN_FILE="/root/domain"
+NS_TARGET_FILE="/etc/xray/domain"
+UPSTREAM="127.0.0.1:22"
+LISTEN_ADDR=":5300"
+PUBLIC_PORT="53"
+SERVICE="server.service"
+TMP_DIR=""
+CF_CONFIG=""
+CF_TOKEN=""
 
-	if [[ "${#RECORD}" -le 10 ]]; then
-		RECORD=$(
-			curl -sLX POST "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-			-H "X-Auth-Email: ${CF_ID}" \
-			-H "X-Auth-Key: ${CF_KEY}" \
-			-H "Content-Type: application/json" \
-			--data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}' | jq -r .result.id
-		)
-	fi
+info() { printf '[RIPZZ-SLOWDNS] %s\n' "$*"; }
+warn() { printf '[PERINGATAN] %s\n' "$*" >&2; }
+fail() { printf '[GAGAL] %s\n' "$*" >&2; exit 1; }
 
-	RESULT=$(
-		curl -sLX PUT "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${RECORD}" \
-		-H "X-Auth-Email: ${CF_ID}" \
-		-H "X-Auth-Key: ${CF_KEY}" \
-		-H "Content-Type: application/json" \
-		--data '{"type":"NS","name":"'${NS_DOMAIN}'","content":"'${DOMAIN_PATH}'","proxied":false}'
-	)
-	echo $NS_DOMAIN >/etc/xray/dns
+cleanup() {
+    unset CF_TOKEN
+    [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'fail "Proses dihentikan pada baris $LINENO."' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || fail "Jalankan sebagai root: sudo bash $0"
+    [ "$(uname -s)" = Linux ] || fail "Installer hanya mendukung Linux."
+    [ -r /etc/os-release ] || fail "Tidak dapat membaca /etc/os-release."
+    . /etc/os-release
+    case "${ID:-}" in ubuntu|debian) ;; *) fail "Sistem yang didukung: Ubuntu atau Debian." ;; esac
+    command -v systemctl >/dev/null 2>&1 || fail "systemd tidak ditemukan."
+    systemctl is-system-running >/dev/null 2>&1 || {
+        state="$(systemctl is-system-running 2>/dev/null || true)"
+        [ "$state" = "degraded" ] || fail "systemd belum siap (status: ${state:-unknown})."
+    }
 }
 
-setup_dnstt() {
-	cd
-	rm -rf *
-	mkdir -p /etc/slowdns
-	wget -O dnstt-server "${REPOS}slowdns/dnstt-server" >/dev/null 2>&1
-	chmod +x dnstt-server >/dev/null 2>&1
-	wget -O dnstt-client "${REPOS}slowdns/dnstt-client" >/dev/null 2>&1
-	chmod +x dnstt-client >/dev/null 2>&1
-	./dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
-	chmod +x *
-	mv * /etc/slowdns
-	wget -O /etc/systemd/system/client.service "${REPOS}slowdns/client" >/dev/null 2>&1
-	wget -O /etc/systemd/system/server.service "${REPOS}slowdns/server" >/dev/null 2>&1
-	sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/client.service 
-	sed -i "s/xxxx/$NS_DOMAIN/g" /etc/systemd/system/server.service 
+install_packages() {
+    info "Memasang paket yang dibutuhkan..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y ca-certificates curl wget jq dnsutils iptables iproute2 file python3
+    for cmd in curl wget jq dig iptables ss file; do
+        command -v "$cmd" >/dev/null 2>&1 || fail "Paket/perintah wajib tidak tersedia: $cmd"
+    done
+    iptables -t nat -S >/dev/null 2>&1 || fail "iptables NAT tidak dapat diakses."
 }
-ns_domain_cloudflare
-setup_dnstt
+
+valid_domain() {
+    local d="${1%.}" label
+    [[ ${#d} -le 253 && "$d" == *.* ]] || return 1
+    [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    [[ "$d" != .* && "$d" != *. && "$d" != *..* ]] || return 1
+    IFS='.' read -r -a labels <<< "$d"
+    for label in "${labels[@]}"; do
+        [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+    done
+}
+
+read_one_line() {
+    local prompt="$1" default="${2:-}" result
+    if [ -n "$default" ]; then
+        read -r -p "$prompt [$default]: " result || fail "Input dibatalkan."
+        printf '%s' "${result:-$default}"
+    else
+        read -r -p "$prompt: " result || fail "Input dibatalkan."
+        printf '%s' "$result"
+    fi
+}
+
+get_public_ipv4() {
+    local ip
+    ip="$(curl -4fsS --connect-timeout 8 --max-time 15 https://api.ipify.org)" ||
+        fail "Tidak dapat mendeteksi IPv4 publik VPS."
+    python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$ip" >/dev/null 2>&1 ||
+        fail "Alamat IPv4 publik tidak valid: $ip"
+    printf '%s' "$ip"
+}
+
+load_existing_domain() {
+    if [ -s "$DNS_FILE" ]; then
+        tr -d ' \r\n' < "$DNS_FILE"
+    fi
+}
+
+choose_domain_mode() {
+    local choice old_domain root_domain ns_target label
+    old_domain="$(load_existing_domain || true)"
+    printf '\nMetode konfigurasi domain:\n'
+    printf '  1. Manual (DNS diatur sendiri)\n'
+    printf '  2. Otomatis Cloudflare (API Token)\n'
+    choice="$(read_one_line 'Pilih metode' '1')"
+    case "$choice" in
+        1|manual)
+            DOMAIN_MODE="manual"
+            TUNNEL_DOMAIN="$(read_one_line 'Masukkan domain NS/tunnel lengkap' "$old_domain")"
+            valid_domain "$TUNNEL_DOMAIN" || fail "Domain NS tidak valid."
+            NS_TARGET=""
+            if [ -s "$NS_TARGET_FILE" ]; then
+                NS_TARGET="$(tr -d ' \r\n' < "$NS_TARGET_FILE")"
+                if valid_domain "$NS_TARGET"; then
+                    info "Target nameserver yang tercatat di $NS_TARGET_FILE: $NS_TARGET"
+                else
+                    NS_TARGET=""
+                fi
+            fi
+            info "Mode manual: buat record DNS sendiri sebelum pengujian koneksi."
+            ;;
+        2|cloudflare|auto)
+            DOMAIN_MODE="cloudflare"
+            [ -s "$ROOT_DOMAIN_FILE" ] || fail "File $ROOT_DOMAIN_FILE tidak ditemukan/kosong."
+            [ -s "$NS_TARGET_FILE" ] || fail "File $NS_TARGET_FILE tidak ditemukan/kosong."
+            root_domain="$(tr -d ' \r\n' < "$ROOT_DOMAIN_FILE")"
+            ns_target="$(tr -d ' \r\n' < "$NS_TARGET_FILE")"
+            valid_domain "$root_domain" || fail "Isi $ROOT_DOMAIN_FILE bukan domain utama yang valid."
+            valid_domain "$ns_target" || fail "Isi $NS_TARGET_FILE bukan hostname NS target yang valid."
+            label="$(read_one_line 'Label domain tunnel' 'ns')"
+            [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ||
+                fail "Label domain tidak valid."
+            TUNNEL_DOMAIN="${label}.${root_domain}"
+            NS_TARGET="$ns_target"
+            ROOT_DOMAIN="$root_domain"
+            info "Domain utama : $ROOT_DOMAIN"
+            info "Domain tunnel: $TUNNEL_DOMAIN"
+            info "NS target    : $NS_TARGET"
+            ;;
+        *) fail "Pilihan tidak dikenal." ;;
+    esac
+}
+
+cloudflare_api() {
+    curl -fsS --connect-timeout 10 --max-time 30 --config "$CF_CONFIG" \
+        -H 'Content-Type: application/json' "$@"
+}
+
+setup_cloudflare() {
+    local public_ip zone_json zone_id a_json ns_json record_id payload result count
+    public_ip="$(get_public_ipv4)"
+    info "IPv4 publik VPS: $public_ip"
+    printf '\nCloudflare API Token (input disembunyikan).\n'
+    printf 'Token memerlukan Zone:Read serta DNS:Read dan DNS:Edit pada zone terkait.\n'
+    read -r -s -p 'Cloudflare API Token: ' CF_TOKEN || fail "Input token dibatalkan."
+    printf '\n'
+    [[ "$CF_TOKEN" =~ ^[A-Za-z0-9_-]{20,}$ ]] || fail "Format API Token tidak valid."
+
+    CF_CONFIG="$TMP_DIR/cloudflare.curl"
+    printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN" > "$CF_CONFIG"
+    chmod 0600 "$CF_CONFIG"
+
+    zone_json="$(cloudflare_api --get \
+        --data-urlencode "name=$ROOT_DOMAIN" \
+        --data-urlencode 'status=active' \
+        'https://api.cloudflare.com/client/v4/zones')" ||
+        fail "Gagal menghubungi Cloudflare API saat mencari zone."
+    jq -e '.success == true and (.result | length) >= 1' >/dev/null <<< "$zone_json" ||
+        fail "Zone aktif $ROOT_DOMAIN tidak ditemukan atau token tidak memiliki izin Zone:Read."
+    zone_id="$(jq -r '.result[0].id' <<< "$zone_json")"
+    [ -n "$zone_id" ] && [ "$zone_id" != null ] || fail "Cloudflare tidak mengembalikan Zone ID."
+
+    # Pastikan host nameserver sudah memiliki A record DNS-only yang menunjuk ke VPS.
+    a_json="$(cloudflare_api --get \
+        --data-urlencode 'type=A' \
+        --data-urlencode "name=$NS_TARGET" \
+        "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records")" ||
+        fail "Gagal memeriksa A record untuk $NS_TARGET."
+    jq -e --arg ip "$public_ip" \
+        '.success == true and any(.result[]; .type == "A" and .content == $ip and .proxied == false)' \
+        >/dev/null <<< "$a_json" ||
+        fail "A record $NS_TARGET harus DNS Only (proxied=false) dan menunjuk ke $public_ip. Perbaiki record A terlebih dahulu."
+
+    # NS target tidak boleh berada di dalam zona tunnel yang didelegasikan.
+    case "$NS_TARGET" in
+        "$TUNNEL_DOMAIN"|*."$TUNNEL_DOMAIN")
+            fail "NS target harus berada di luar domain tunnel yang didelegasikan." ;;
+    esac
+
+    ns_json="$(cloudflare_api --get \
+        --data-urlencode 'type=NS' \
+        --data-urlencode "name=$TUNNEL_DOMAIN" \
+        "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records")" ||
+        fail "Gagal memeriksa NS record yang sudah ada."
+    jq -e '.success == true' >/dev/null <<< "$ns_json" ||
+        fail "Cloudflare gagal membaca NS record."
+    count="$(jq '.result | length' <<< "$ns_json")"
+    [ "$count" -le 1 ] || fail "Ditemukan lebih dari satu NS record untuk $TUNNEL_DOMAIN; periksa manual di Cloudflare."
+    payload="$(jq -cn --arg name "$TUNNEL_DOMAIN" --arg content "$NS_TARGET" \
+        '{type:"NS",name:$name,content:$content,ttl:1}')"
+
+    if [ "$count" -eq 1 ]; then
+        record_id="$(jq -r '.result[0].id' <<< "$ns_json")"
+        result="$(cloudflare_api -X PUT \
+            --data "$payload" \
+            "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records/$record_id")" ||
+            fail "Gagal memperbarui NS record Cloudflare."
+    else
+        result="$(cloudflare_api -X POST \
+            --data "$payload" \
+            "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records")" ||
+            fail "Gagal membuat NS record Cloudflare."
+    fi
+    jq -e '.success == true' >/dev/null <<< "$result" ||
+        fail "Cloudflare menolak pembuatan/pembaruan NS record: $(jq -c '.errors // .' <<< "$result")"
+
+    unset CF_TOKEN
+    rm -f -- "$CF_CONFIG"
+    CF_CONFIG=""
+    info "NS Cloudflare berhasil disiapkan: $TUNNEL_DOMAIN -> $NS_TARGET"
+}
+
+download_and_validate() {
+    local arch description
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64) ;;
+        *) fail "Binary repository ini akan divalidasi untuk x86_64. Arsitektur VPS terdeteksi: $arch. Jangan gunakan binary yang belum cocok." ;;
+    esac
+
+    info "Mengunduh DNSTT server dari repository $REPO_BASE ..."
+    curl -fL --retry 3 --connect-timeout 10 --max-time 180 \
+        "$REPO_BASE/dnstt-server" -o "$TMP_DIR/dnstt-server"
+    [ -s "$TMP_DIR/dnstt-server" ] || fail "Binary dnstt-server hasil download kosong."
+    description="$(file -b "$TMP_DIR/dnstt-server")"
+    [[ "$description" == *ELF* && "$description" == *x86-64* ]] ||
+        fail "Binary bukan ELF x86-64 yang valid: $description"
+    chmod 0755 "$TMP_DIR/dnstt-server"
+
+    info "Mengunduh template service server dari repository..."
+    curl -fL --retry 3 --connect-timeout 10 --max-time 60 \
+        "$REPO_BASE/server" -o "$TMP_DIR/server.service"
+    [ -s "$TMP_DIR/server.service" ] || fail "Template server.service kosong."
+    grep -Fq 'ExecStart=/etc/slowdns/dnstt-server -udp :5300 -privkey-file /etc/slowdns/server.key xxxx 127.0.0.1:443' \
+        "$TMP_DIR/server.service" ||
+        fail "Template service repository berubah/tidak sesuai. File tidak dipasang demi keamanan."
+    grep -Fq 'CAP_NET_ADMIN' "$TMP_DIR/server.service" ||
+        fail "Template service tidak memiliki CAP_NET_ADMIN untuk mekanisme redirect DNSTT."
+    grep -Fq 'NoNewPrivileges=true' "$TMP_DIR/server.service" ||
+        fail "Template service tidak memiliki NoNewPrivileges=true."
+    sed -i \
+        -e "s|xxxx|$TUNNEL_DOMAIN|g" \
+        -e 's|127.0.0.1:443|127.0.0.1:22|g' \
+        "$TMP_DIR/server.service"
+    grep -Fq "ExecStart=/etc/slowdns/dnstt-server -udp :5300 -privkey-file /etc/slowdns/server.key $TUNNEL_DOMAIN $UPSTREAM" \
+        "$TMP_DIR/server.service" ||
+        fail "Hasil penyesuaian ExecStart tidak sesuai."
+}
+
+prepare_keys() {
+    local key="$INSTALL_DIR/server.key" pub="$INSTALL_DIR/server.pub"
+    if [ -e "$key" ] && [ ! -s "$key" ]; then fail "server.key ada tetapi kosong; key lama tidak akan ditimpa."; fi
+    if [ -e "$pub" ] && [ ! -s "$pub" ]; then fail "server.pub ada tetapi kosong; key lama tidak akan ditimpa."; fi
+    if [ -s "$key" ] && [ ! -s "$pub" ]; then
+        fail "server.key ada tetapi server.pub hilang. Pasangan key tidak akan dibuat ulang otomatis."
+    fi
+    if [ ! -e "$key" ] && [ -s "$pub" ]; then
+        fail "server.pub ada tanpa server.key. Pasangan key tidak akan ditimpa."
+    fi
+    if [ ! -e "$key" ] && [ ! -e "$pub" ]; then
+        info "Membuat pasangan server key baru..."
+        "$TMP_DIR/dnstt-server" -gen-key \
+            -privkey-file "$TMP_DIR/server.key" \
+            -pubkey-file "$TMP_DIR/server.pub"
+        [ -s "$TMP_DIR/server.key" ] && [ -s "$TMP_DIR/server.pub" ] ||
+            fail "DNSTT gagal menghasilkan pasangan key."
+    fi
+}
+
+check_existing_service() {
+    for path in "$INSTALL_DIR" "$INSTALL_DIR/server.key" "$INSTALL_DIR/server.pub" \
+                "$INSTALL_DIR/dnstt-server" /etc/xray "$DNS_FILE" "$UNIT_FILE"; do
+        [ ! -L "$path" ] || fail "Path $path adalah symbolic link; periksa manual sebelum melanjutkan."
+    done
+    if [ -e "$UNIT_FILE" ]; then
+        [ -f "$UNIT_FILE" ] && [ ! -L "$UNIT_FILE" ] ||
+            fail "$UNIT_FILE bukan file reguler; periksa manual."
+        grep -Fq '/etc/slowdns/dnstt-server' "$UNIT_FILE" ||
+            fail "server.service yang sudah ada tidak dikenali sebagai service SlowDNS ini. Tidak ditimpa."
+    fi
+    if systemctl is-active --quiet client.service 2>/dev/null; then
+        warn "client.service sedang aktif. Installer ini tidak membuat atau mengaktifkan client, dan tidak akan mengubah service lama tersebut."
+    fi
+}
+
+install_service() {
+    local old_domain
+    require_root
+    TMP_DIR="$(mktemp -d /tmp/ripzz-slowdns.XXXXXX)"
+    install_packages
+    ss -H -ltn | awk '$4 ~ /:22$/ {found=1} END {exit !found}' ||
+        fail "SSH tidak terlihat mendengarkan pada TCP 22. Pastikan SSH port 22 aktif sebelum memasang SlowDNS."
+    choose_domain_mode
+    download_and_validate
+    check_existing_service
+    prepare_keys
+
+    # Cloudflare API is only called when the selected mode is Cloudflare.
+    if [ "${DOMAIN_MODE:-}" = "cloudflare" ]; then
+        setup_cloudflare
+    fi
+
+    info "Menyiapkan direktori dan file SlowDNS..."
+    install -d -o root -g root -m 0755 "$INSTALL_DIR"
+    install -d -o root -g root -m 0755 /etc/xray
+
+    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+        systemctl stop "$SERVICE"
+    fi
+
+    install -o root -g root -m 0755 "$TMP_DIR/dnstt-server" "$INSTALL_DIR/dnstt-server"
+    if [ -s "$TMP_DIR/server.key" ]; then
+        install -o root -g root -m 0600 "$TMP_DIR/server.key" "$INSTALL_DIR/server.key"
+        install -o root -g root -m 0644 "$TMP_DIR/server.pub" "$INSTALL_DIR/server.pub"
+    else
+        chmod 0600 "$INSTALL_DIR/server.key"
+        chmod 0644 "$INSTALL_DIR/server.pub"
+    fi
+
+    install -o root -g root -m 0644 "$TMP_DIR/server.service" "$UNIT_FILE"
+    printf '%s\n' "$TUNNEL_DOMAIN" > "$TMP_DIR/dns"
+    install -o root -g root -m 0644 "$TMP_DIR/dns" "$DNS_FILE"
+
+    systemctl daemon-reload
+    systemctl enable "$SERVICE"
+    systemctl restart "$SERVICE"
+    sleep 2
+
+    systemctl is-active --quiet "$SERVICE" ||
+        fail "server.service gagal aktif. Periksa: journalctl -u $SERVICE -n 100 --no-pager"
+    ss -H -lunp | awk '$5 ~ /:5300$/ {found=1} END {exit !found}' ||
+        fail "Service aktif tetapi listener UDP 5300 tidak ditemukan."
+    if ! iptables -t nat -S 2>/dev/null | grep -Eq -- '--dport 53.*(REDIRECT|DNAT).*5300|5300.*(REDIRECT|DNAT).*--dport 53'; then
+        fail "Listener UDP 5300 aktif, tetapi aturan redirect UDP 53 ke 5300 tidak ditemukan. Periksa journalctl -u $SERVICE dan aturan NAT sebelum menggunakan tunnel."
+    fi
+
+    info "Instalasi SlowDNS RIPZZ STORE selesai."
+    printf '\n'
+    printf 'Domain tunnel : %s\n' "$TUNNEL_DOMAIN"
+    printf 'Listener      : UDP %s\n' "$LISTEN_ADDR"
+    printf 'Port publik   : UDP %s (redirect DNSTT)\n' "$PUBLIC_PORT"
+    printf 'Upstream SSH  : %s\n' "$UPSTREAM"
+    printf 'Private key   : %s/server.key\n' "$INSTALL_DIR"
+    printf 'Public key    : %s/server.pub\n' "$INSTALL_DIR"
+    printf 'Domain file   : %s\n' "$DNS_FILE"
+    printf '\n'
+    printf 'Status        : '
+    systemctl is-active "$SERVICE"
+    printf '\n'
+    info "Client tidak diunduh, tidak dibuat, dan tidak diaktifkan pada VPS."
+    if [ "${DOMAIN_MODE:-}" = "manual" ]; then
+        printf '\nDNS manual yang harus tersedia:\n'
+        printf '  A   %s   -> IP publik VPS (DNS Only)\n' "${NS_TARGET:-HOST-NAMESERVER}"
+        printf '  NS  %s   -> %s\n' "$TUNNEL_DOMAIN" "${NS_TARGET:-HOST-NAMESERVER}"
+    fi
+    info "Periksa firewall/security group provider: izinkan UDP 53 dari internet."
+    info "Jika UFW aktif, pastikan paket hasil DNAT ke UDP 5300 tidak diblokir oleh chain INPUT."
+}
+
+uninstall_service() {
+    require_root
+    [ -f "$UNIT_FILE" ] || fail "server.service tidak ditemukan."
+    grep -Fq '/etc/slowdns/dnstt-server' "$UNIT_FILE" ||
+        fail "Service yang ada tidak dikenali; tidak dihapus."
+    systemctl disable --now "$SERVICE" || true
+    rm -f -- "$UNIT_FILE"
+    systemctl daemon-reload
+    systemctl reset-failed "$SERVICE" 2>/dev/null || true
+    info "Service SlowDNS dihapus. Binary, key, dan $DNS_FILE tetap dipertahankan."
+    warn "Jika binary meninggalkan aturan firewall, periksa tabel NAT secara manual; installer tidak menghapus aturan firewall yang tidak dapat diidentifikasi dengan aman."
+}
+
+main() {
+    local action="${1:-}"
+    [ "$#" -le 1 ] || fail "Gunakan: bash $0 [install|uninstall]"
+    if [ -z "$action" ]; then
+        printf '\n===== RIPZZ STORE SLOWDNS =====\n'
+        printf '1. Install / Reinstall\n'
+        printf '2. Uninstall service (data tetap disimpan)\n'
+        action="$(read_one_line 'Pilih menu' '1')"
+    fi
+    case "$action" in
+        1|install) install_service ;;
+        2|uninstall) uninstall_service ;;
+        -h|--help|-help)
+            printf 'Penggunaan: bash %s [install|uninstall]\n' "$0"
+            ;;
+        *) fail "Pilihan tidak dikenal. Gunakan install atau uninstall." ;;
+    esac
+}
+
+main "$@"
