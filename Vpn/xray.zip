@@ -357,7 +357,6 @@ auto_system() {
         echo "$pekerjaan_cron" > "$cron_file"
     fi
 }
-
 clear
 function pasang_ssl() {
 # ==============================
