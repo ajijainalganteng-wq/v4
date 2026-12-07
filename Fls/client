@@ -7,7 +7,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=/etc/slowdns/dnstt-client -udp 1.1.1.1:53 -pubkey-file /etc/slowdns/server.pub xxxx 127.0.0.1:2223
+ExecStart=/etc/slowdns/dnstt-client -udp 8.8.8.8:53 -pubkey-file /etc/slowdns/server.pub xxxx 127.0.0.1:2223
 Restart=on-failure
 RestartSec=3
 
