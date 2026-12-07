@@ -1,143 +1,352 @@
 #!/bin/bash
-# Mod By NEWBIE VPN 
-echo "✨ FILE ENC BY RIPZZSTORE"
-# By NEWBIE VPN 
-# ==================================================
-# Link Hosting Kalian
-REPO="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
-
-# initialisasi var
+# FIX-OVPN-V2 (penanda versi: dipakai installer untuk memastikan salinan GitHub tidak usang)
+# REV: v3 - OpenVPN installer untuk Ubuntu 20.04 / 22.04 / 24.04 (OpenVPN 2.4 - 2.6, OpenSSL 1.1 / 3.x)
 export DEBIAN_FRONTEND=noninteractive
-OS=`uname -m`;
-MYIP=$(wget -qO- ipinfo.io/ip);
-MYIP2="s/xxxxxxxxx/$MYIP/g";
-ANU=$(ip -o $ANU -4 route show to default | awk '{print $5}');
 
-# Install OpenVPN dan Easy-RSA
-apt install openvpn easy-rsa unzip -y
-apt install openssl iptables iptables-persistent -y
-mkdir -p /etc/openvpn/server/easy-rsa/
-cd /etc/openvpn/
-wget ${REPO}Vpn/vpn.zip
-unzip vpn.zip
-rm -f vpn.zip
-chown -R root:root /etc/openvpn/server/easy-rsa/
+VPN_ZIP_URL="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Vpn/vpn.zip"
+OVPN_DIR="/etc/openvpn"
+SRV_DIR="/etc/openvpn/server"
+WEB_DIR="/var/www/html"
+PAM_DST="/usr/lib/openvpn/openvpn-plugin-auth-pam.so"
+SERVICES="server-tcp server-udp"
+DATA_CIPHERS="AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC"
+FAILED=0
 
-cd
-mkdir -p /usr/lib/openvpn/
-cp /usr/lib/x86_64-linux-gnu/openvpn/plugins/openvpn-plugin-auth-pam.so /usr/lib/openvpn/openvpn-plugin-auth-pam.so
+OS=$(uname -m)
+MYIP=$(wget -qO- --timeout=10 ipinfo.io/ip 2>/dev/null)
+domain=$(cat /root/domain 2>/dev/null)
+HOST="${domain:-$MYIP}"
 
-# nano /etc/default/openvpn
-sed -i 's/#AUTOSTART="all"/AUTOSTART="all"/g' /etc/default/openvpn
+info() { echo "[INFO] $*"; }
+warn() { echo "[WARN] $*" >&2; }
+die()  { echo "[ERROR] $*" >&2; exit 1; }
 
-# restart openvpn dan cek status openvpn
-systemctl enable --now openvpn-server@server-tcp
-systemctl enable --now openvpn-server@server-udp
-/etc/init.d/openvpn restart
-/etc/init.d/openvpn status
+ver_ge() { dpkg --compare-versions "$1" ge "$2"; }
+abspath() { case "$1" in /*) echo "$1" ;; *) echo "$SRV_DIR/$1" ;; esac; }
+# tambahkan baris ke file conf hanya bila belum ada (file, regex, baris)
+add_opt() { grep -Eq "$2" "$1" || echo "$3" >> "$1"; }
+mask2cidr() {
+  local c=0 o
+  for o in ${1//./ }; do
+    case $o in
+      255) c=$((c+8)) ;; 254) c=$((c+7)) ;; 252) c=$((c+6)) ;; 248) c=$((c+5)) ;;
+      240) c=$((c+4)) ;; 224) c=$((c+3)) ;; 192) c=$((c+2)) ;; 128) c=$((c+1)) ;;
+    esac
+  done
+  echo "$c"
+}
 
-# aktifkan ip4 forwarding
-echo 1 > /proc/sys/net/ipv4/ip_forward
-sed -i 's/#net.ipv4.ip_forward=1/net.ipv4.ip_forward=1/g' /etc/sysctl.conf
+# ---------------------------------------------------------------------------
+# 1. Paket yang dibutuhkan (sebelumnya tidak diinstal -> unzip/zip/openvpn hilang)
+# ---------------------------------------------------------------------------
+install_packages() {
+  [ "$(id -u)" -eq 0 ] || die "Jalankan script ini sebagai root"
+  [ -n "$HOST" ] || die "Domain/IP tidak terdeteksi (isi /root/domain atau cek koneksi internet)"
+  [ -r /etc/os-release ] && . /etc/os-release && info "OS: ${PRETTY_NAME:-unknown} ($OS)"
 
-# Buat config client TCP 1194
-cat > /etc/openvpn/tcp.ovpn <<-END
-client
-dev tun
-proto tcp
-remote xxxxxxxxx 1194
-resolv-retry infinite
-route-method exe
-nobind
-persist-key
-persist-tun
-auth-user-pass
-comp-lzo
-verb 3
-END
+  echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections 2>/dev/null
+  echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections 2>/dev/null
+  apt-get update -y >/dev/null 2>&1
+  apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+    openvpn easy-rsa openssl unzip zip wget iptables iptables-persistent >/dev/null \
+    || die "Gagal menginstal paket (cek apt / koneksi internet)"
+  command -v openvpn >/dev/null 2>&1 || die "openvpn tidak terpasang"
+  OVPNV=$(openvpn --version 2>/dev/null | head -n1 | awk '{print $2}')
+  info "OpenVPN versi: $OVPNV | $(openssl version)"
+}
 
-sed -i $MYIP2 /etc/openvpn/tcp.ovpn;
+# ---------------------------------------------------------------------------
+# 2. Unduh & ekstrak vpn.zip (unduh + validasi DULU, baru hapus /etc/openvpn)
+# ---------------------------------------------------------------------------
+ovpn_install() {
+  local tmpzip
+  tmpzip=$(mktemp /tmp/vpnzip.XXXXXX) || die "mktemp gagal"
+  wget -q -O "$tmpzip" "$VPN_ZIP_URL" || { rm -f "$tmpzip"; die "vpn.zip gagal diunduh"; }
+  unzip -tq "$tmpzip" >/dev/null 2>&1 || { rm -f "$tmpzip"; die "vpn.zip rusak / bukan file zip"; }
 
-# Buat config client UDP 2200
-cat > /etc/openvpn/udp.ovpn <<-END
-client
-dev tun
-proto udp
-remote xxxxxxxxx 2200
-resolv-retry infinite
-route-method exe
-nobind
-persist-key
-persist-tun
-auth-user-pass
-comp-lzo
-verb 3
-END
+  systemctl stop 'openvpn-server@*' >/dev/null 2>&1
+  [ -d "$OVPN_DIR" ] && tar czf "/root/openvpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz" -C /etc openvpn 2>/dev/null
+  rm -rf "$OVPN_DIR"
+  mkdir -p "$OVPN_DIR"
+  unzip -o -q -d "$OVPN_DIR" "$tmpzip"
+  rm -f "$tmpzip"
 
-sed -i $MYIP2 /etc/openvpn/udp.ovpn;
+  for s in $SERVICES; do
+    [ -s "$SRV_DIR/$s.conf" ] || die "$SRV_DIR/$s.conf tidak ada setelah ekstrak vpn.zip"
+    sed -i 's/\r$//' "$SRV_DIR/$s.conf"                                  # buang CRLF bila zip dibuat di Windows
+    [ -n "$(tail -c1 "$SRV_DIR/$s.conf")" ] && echo >> "$SRV_DIR/$s.conf" # pastikan diakhiri newline
+  done
+  [ -d "$SRV_DIR/easy-rsa" ] && chown -R root:root "$SRV_DIR/easy-rsa"
+}
 
-# Buat config client SSL
-cat > /etc/openvpn/ssl.ovpn <<-END
-client
-dev tun
-proto tcp
-remote xxxxxxxxx 443
-resolv-retry infinite
-route-method exe
-nobind
-persist-key
-persist-tun
-auth-user-pass
-comp-lzo
-verb 3
-END
+# ---------------------------------------------------------------------------
+# 3. Sertifikat, DH, kunci TLS (OpenSSL 3 menolak sertifikat/DH lemah)
+# ---------------------------------------------------------------------------
+cert_ok() {
+  [ -s server.crt ] && [ -s server.key ] && [ -s ca.crt ] || return 1
+  openssl x509 -in server.crt -noout -checkend 86400 >/dev/null 2>&1 || return 1
+  openssl verify -auth_level 2 -CAfile ca.crt server.crt >/dev/null 2>&1 || return 1
+  [ "$(openssl x509 -in server.crt -noout -pubkey 2>/dev/null | openssl md5)" = \
+    "$(openssl pkey -in server.key -pubout 2>/dev/null | openssl md5)" ] || return 1
+  return 0
+}
 
-sed -i $MYIP2 /etc/openvpn/ssl.ovpn;
+issue_server_cert() {
+  openssl genrsa -out server.key 2048 || die "gagal membuat server.key"
+  openssl req -new -key server.key -out server.csr -subj "/CN=server" || die "gagal membuat CSR"
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > server.ext
+  openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -out server.crt -days 3650 -sha256 -extfile server.ext || die "gagal menerbitkan server.crt"
+  rm -f server.csr server.ext
+}
 
-cd
-# pada tulisan xxx ganti dengan alamat ip address VPS anda
-/etc/init.d/openvpn restart
+setup_certs() {
+  cd "$SRV_DIR" || die "$SRV_DIR tidak ada"
 
-# masukkan certificatenya ke dalam config client TCP 1194
-echo '<ca>' >> /etc/openvpn/tcp.ovpn
-cat /etc/openvpn/server/ca.crt >> /etc/openvpn/tcp.ovpn
-echo '</ca>' >> /etc/openvpn/tcp.ovpn
+  if cert_ok; then
+    info "Sertifikat server dari vpn.zip valid, dipakai apa adanya"
+  else
+    info "Sertifikat server kedaluwarsa/lemah/tidak cocok -> diterbitkan ulang"
+    if [ ! -s ca.key ] || [ ! -s ca.crt ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt \
+        -days 3650 -sha256 -subj "/CN=OpenVPN-CA" || die "gagal membuat CA"
+    fi
+    issue_server_cert
+  fi
+  chmod 600 server.key ca.key 2>/dev/null
 
-# Copy config OpenVPN client ke home directory root agar mudah didownload ( TCP 1194 )
-cp /etc/openvpn/tcp.ovpn /home/vps/public_html/tcp.ovpn
+  # DH: OpenSSL 3 menolak DH < 2048 bit ("dh key too small")
+  local s f bits
+  for s in $SERVICES; do
+    f=$(awk '$1=="dh"{print $2; exit}' "$SRV_DIR/$s.conf")
+    [ -n "$f" ] && [ "$f" != "none" ] || continue
+    f=$(abspath "$f")
+    bits=$(openssl dhparam -in "$f" -noout -text 2>/dev/null | head -n1 | grep -oE '[0-9]+ bit' | grep -oE '[0-9]+')
+    if [ -z "$bits" ] || [ "$bits" -lt 2048 ]; then
+      info "Membuat DH 2048-bit baru: $f (bisa 10-60 detik)"
+      openssl dhparam -out "$f" 2048 >/dev/null 2>&1 || die "gagal membuat DH"
+    fi
+  done
 
-# masukkan certificatenya ke dalam config client UDP 2200
-echo '<ca>' >> /etc/openvpn/udp.ovpn
-cat /etc/openvpn/server/ca.crt >> /etc/openvpn/udp.ovpn
-echo '</ca>' >> /etc/openvpn/udp.ovpn
+  # tls-auth / tls-crypt: buat bila dirujuk conf tapi filenya tidak ada
+  local key
+  for s in $SERVICES; do
+    key=$(awk '$1=="tls-auth"||$1=="tls-crypt"{print $2; exit}' "$SRV_DIR/$s.conf")
+    [ -n "$key" ] || continue
+    key=$(abspath "$key")
+    if [ ! -s "$key" ]; then
+      info "Membuat kunci TLS: $key"
+      openvpn --genkey secret "$key" 2>/dev/null || openvpn --genkey --secret "$key" || die "gagal membuat $key"
+    fi
+  done
+}
 
-# Copy config OpenVPN client ke home directory root agar mudah didownload ( UDP 2200 )
-cp /etc/openvpn/udp.ovpn /home/vps/public_html/udp.ovpn
+# ---------------------------------------------------------------------------
+# 4. Sesuaikan server conf + service systemd, lalu jalankan
+# ---------------------------------------------------------------------------
+config_easy() {
+  cd /root || cd /
 
-# masukkan certificatenya ke dalam config client SSL
-echo '<ca>' >> /etc/openvpn/ssl.ovpn
-cat /etc/openvpn/server/ca.crt >> /etc/openvpn/ssl.ovpn
-echo '</ca>' >> /etc/openvpn/ssl.ovpn
+  # plugin PAM: lokasi berbeda antar distro/arsitektur
+  mkdir -p /usr/lib/openvpn/
+  local PAMSO
+  PAMSO=$(find /usr/lib /usr/lib64 -name 'openvpn-plugin-auth-pam.so' 2>/dev/null | grep -v '^/usr/lib/openvpn/' | head -n 1)
+  [ -n "$PAMSO" ] || die "openvpn-plugin-auth-pam.so tidak ditemukan"
+  cp -f "$PAMSO" "$PAM_DST" || die "gagal menyalin plugin PAM"
 
-# Copy config OpenVPN client ke home directory root agar mudah didownload ( SSL )
-cp /etc/openvpn/ssl.ovpn /home/vps/public_html/ssl.ovpn
+  local s f p k
+  for s in $SERVICES; do
+    f="$SRV_DIR/$s.conf"
+    # arahkan semua baris plugin PAM ke lokasi yang pasti ada
+    sed -i "s#^\(plugin[[:space:]]\+\)[^[:space:]]*openvpn-plugin-auth-pam\.so#\1$PAM_DST#" "$f"
 
-#firewall untuk memperbolehkan akses UDP dan akses jalur TCP
+    if ver_ge "$OVPNV" 2.5; then
+      # OpenVPN >= 2.6: allow-compression default "no" -> menolak comp-lzo dari client
+      add_opt "$f" '^allow-compression' 'allow-compression yes'
+      # OpenVPN >= 2.5: cipher AES-256-CBC lama tidak otomatis dinegosiasikan lagi
+      add_opt "$f" '^(data-ciphers|ncp-ciphers)[[:space:]]' "data-ciphers $DATA_CIPHERS"
+    fi
 
-iptables -t nat -I POSTROUTING -s 10.6.0.0/24 -o $ANU -j MASQUERADE
-iptables -t nat -I POSTROUTING -s 10.7.0.0/24 -o $ANU -j MASQUERADE
-iptables-save > /etc/iptables.up.rules
-chmod +x /etc/iptables.up.rules
+    # direktori log/status harus ada, kalau tidak service gagal start
+    for k in status log log-append ifconfig-pool-persist; do
+      p=$(awk -v k="$k" '$1==k{print $2; exit}' "$f")
+      case "$p" in /*) mkdir -p "$(dirname "$p")" ;; esac
+    done
+    mkdir -p /var/log/openvpn
 
-iptables-restore -t < /etc/iptables.up.rules
-netfilter-persistent save
-netfilter-persistent reload
+    # crl-verify yang filenya tidak ada membuat server gagal start
+    p=$(awk '$1=="crl-verify"{print $2; exit}' "$f")
+    if [ -n "$p" ] && [ ! -s "$(abspath "$p")" ]; then
+      warn "crl-verify $p tidak ada -> dinonaktifkan di $s.conf"
+      sed -i 's/^crl-verify/#crl-verify/' "$f"
+    fi
 
-# Restart service openvpn
-systemctl enable openvpn
-systemctl start openvpn
-/etc/init.d/openvpn restart
+    # peringatan bila file yang dirujuk conf tidak ada
+    for k in ca cert key; do
+      p=$(awk -v k="$k" '$1==k{print $2; exit}' "$f")
+      [ -n "$p" ] && [ ! -s "$(abspath "$p")" ] && warn "$s.conf: file '$k' ($p) tidak ditemukan"
+    done
+  done
 
-# Delete script
-history -c
-rm -f /root/vpn.sh
+  # Ubuntu 22.04+: openvpn-server@.service punya LimitNPROC=10 -> setuid(nobody)/fork PAM bisa gagal
+  mkdir -p /etc/systemd/system/openvpn-server@.service.d
+  printf '[Service]\nLimitNPROC=infinity\n' > /etc/systemd/system/openvpn-server@.service.d/override.conf
+  systemctl daemon-reload
+}
+
+start_services() {
+  local s
+  systemctl reset-failed 'openvpn-server@*' >/dev/null 2>&1
+  for s in $SERVICES; do
+    systemctl enable "openvpn-server@$s" >/dev/null 2>&1
+    systemctl restart "openvpn-server@$s"
+  done
+  sleep 3
+  for s in $SERVICES; do
+    if systemctl is-active --quiet "openvpn-server@$s"; then
+      info "openvpn-server@$s : aktif"
+    else
+      warn "openvpn-server@$s : GAGAL start. Log terakhir:"
+      journalctl -u "openvpn-server@$s" -n 25 --no-pager >&2
+      FAILED=1
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# 5. IP forwarding + config client (disinkronkan dengan server conf)
+# ---------------------------------------------------------------------------
+build_ovpn() {
+  local name="$1" proto="$2" port="$3" conf="$SRV_DIR/$4" out="$OVPN_DIR/$1.ovpn"
+  local comp cph auth ta tadir tc
+  comp=$(grep -E '^(comp-lzo|compress)([[:space:]]|$)' "$conf" | head -n1)
+  cph=$(awk '$1=="cipher"{print $2; exit}' "$conf")
+  auth=$(awk '$1=="auth"{print $2; exit}' "$conf")
+  ta=$(awk '$1=="tls-auth"{print $2; exit}' "$conf")
+  tadir=$(awk '$1=="tls-auth"{print $3; exit}' "$conf")
+  tc=$(awk '$1=="tls-crypt"{print $2; exit}' "$conf")
+  {
+    echo "client"
+    echo "dev tun"
+    echo "proto $proto"
+    echo "remote $HOST $port"
+    echo "resolv-retry infinite"
+    echo "route-method exe"
+    echo "nobind"
+    echo "persist-key"
+    echo "persist-tun"
+    echo "auth-user-pass"
+    [ -n "$comp" ] && echo "$comp"
+    [ -n "$cph" ] && echo "cipher $cph"
+    [ -n "$auth" ] && echo "auth $auth"
+    [ "$HAS_EKU" = "1" ] && echo "remote-cert-tls server"
+    case "$tadir" in 0) echo "key-direction 1" ;; 1) echo "key-direction 0" ;; esac
+    echo "verb 3"
+    echo "<ca>"
+    openssl x509 -in "$SRV_DIR/ca.crt"
+    echo "</ca>"
+    if [ -n "$ta" ] && [ -s "$(abspath "$ta")" ]; then
+      echo "<tls-auth>"; cat "$(abspath "$ta")"; echo "</tls-auth>"
+    fi
+    if [ -n "$tc" ] && [ -s "$(abspath "$tc")" ]; then
+      echo "<tls-crypt>"; cat "$(abspath "$tc")"; echo "</tls-crypt>"
+    fi
+  } > "$out"
+}
+
+make_follow() {
+  echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-openvpn.conf
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+  echo 1 > /proc/sys/net/ipv4/ip_forward
+  sed -i 's/^#net.ipv4.ip_forward=1/net.ipv4.ip_forward=1/' /etc/sysctl.conf 2>/dev/null
+
+  HAS_EKU=0
+  openssl x509 -in "$SRV_DIR/server.crt" -noout -text 2>/dev/null | grep -q 'TLS Web Server Authentication' && HAS_EKU=1
+
+  build_ovpn tcp    tcp 1194 server-tcp.conf
+  build_ovpn udp    udp 2200 server-udp.conf
+  build_ovpn ws-ssl tcp 443  server-tcp.conf
+  build_ovpn ssl    tcp 443  server-tcp.conf
+}
+
+# ---------------------------------------------------------------------------
+# 6. Publikasi file config ke web
+# ---------------------------------------------------------------------------
+cert_ovpn() {
+  mkdir -p "$WEB_DIR"
+  cp -f "$OVPN_DIR"/tcp.ovpn "$OVPN_DIR"/udp.ovpn "$OVPN_DIR"/ssl.ovpn "$OVPN_DIR"/ws-ssl.ovpn "$WEB_DIR"/
+  chmod 644 "$WEB_DIR"/*.ovpn
+  rm -f "$WEB_DIR/Kyt-Project.zip"
+  zip -j -q "$WEB_DIR/Kyt-Project.zip" "$WEB_DIR/tcp.ovpn" "$WEB_DIR/udp.ovpn" "$WEB_DIR/ssl.ovpn" "$WEB_DIR/ws-ssl.ovpn"
+  chmod 644 "$WEB_DIR/Kyt-Project.zip" 2>/dev/null
+
+cat <<'mySiteOvpn' > "$WEB_DIR/index.html"
+<!DOCTYPE html>
+<html lang="en">
+<!-- Simple OVPN Download site -->
+<head><meta charset="utf-8"><title>OpenVPN Config Download</title></head>
+<body>
+<h2>OpenVPN Config Download</h2>
+<ul>
+<li><a href="tcp.ovpn">OpenVPN TCP</a></li>
+<li><a href="udp.ovpn">OpenVPN UDP</a></li>
+<li><a href="ssl.ovpn">OpenVPN SSL</a></li>
+<li><a href="ws-ssl.ovpn">OpenVPN WS-SSL</a></li>
+<li><a href="Kyt-Project.zip">Semua config (zip)</a></li>
+</ul>
+</body>
+</html>
+mySiteOvpn
+}
+
+# ---------------------------------------------------------------------------
+# 7. Firewall (idempotent, subnet diambil dari server conf)
+# ---------------------------------------------------------------------------
+firewall_setup() {
+  local ANU s net mask subnets=""
+  ANU=$(ip -o -4 route show to default | awk '{print $5}' | head -n 1)
+  [ -n "$ANU" ] || die "interface default tidak terdeteksi"
+
+  for s in $SERVICES; do
+    net=""; mask=""
+    read -r net mask < <(awk '$1=="server"{print $2, $3; exit}' "$SRV_DIR/$s.conf")
+    [ -n "$net" ] && [ -n "$mask" ] && subnets="$subnets $net/$(mask2cidr "$mask")"
+  done
+  [ -n "$subnets" ] || subnets="10.6.0.0/24 10.7.0.0/24"
+
+  for s in $subnets; do
+    iptables -t nat -C POSTROUTING -s "$s" -o "$ANU" -j MASQUERADE 2>/dev/null || \
+      iptables -t nat -I POSTROUTING -s "$s" -o "$ANU" -j MASQUERADE
+  done
+  iptables -C FORWARD -i tun+ -j ACCEPT 2>/dev/null || iptables -I FORWARD -i tun+ -j ACCEPT
+  iptables -C FORWARD -o tun+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
+    iptables -I FORWARD -o tun+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+  iptables-save > /etc/iptables.up.rules
+  chmod +x /etc/iptables.up.rules
+  iptables-restore -t < /etc/iptables.up.rules
+  netfilter-persistent save >/dev/null 2>&1
+  netfilter-persistent reload >/dev/null 2>&1
+}
+
+main() {
+  install_packages
+  ovpn_install
+  setup_certs
+  config_easy
+  make_follow
+  cert_ovpn
+  firewall_setup
+  start_services
+
+  [ -s "$SRV_DIR/server.crt" ] && [ -s "$SRV_DIR/server.key" ] && [ -s "$SRV_DIR/ca.crt" ] || FAILED=1
+  history -c
+  rm -f /root/vpn.sh
+  if [ "$FAILED" -eq 0 ]; then
+    info "OpenVPN selesai dipasang. Config ada di $WEB_DIR dan $OVPN_DIR"
+  else
+    die "Ada service yang gagal. Lihat log di atas."
+  fi
+}
+
+main "$@"
