@@ -276,35 +276,62 @@ export OS_Name=$( cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/
 export Kernel=$( uname -r )
 export Arch=$( uname -m )
 export IP=$( curl -s https://ipinfo.io/ip/ )
-
 function first_setup(){
-timedatectl set-timezone Asia/Jakarta
-echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
-echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
-print_success "Directory Xray"
-if [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "ubuntu" ]]; then
-echo "Setup Dependencies $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-sudo apt update -y
-elif [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "debian" ]]; then
-echo "Setup Dependencies For OS Is $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
-else
-echo -e " Your OS Is Not Supported ($(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g') )"
-fi
-print_install "Menginstall HAProxy 2.0.33)"
-if haproxy -v 2>/dev/null | grep -q "2\.0"; then print_success "HAProxy 2.0 sudah terpasang, lewati build"; return 0; fi
-apt-get install -y haproxy >/dev/null 2>&1
-[ -f /usr/sbin/haproxy ] && [ ! -f /root/haproxy-stock.bak ] && cp /usr/sbin/haproxy /root/haproxy-stock.bak
-apt-get install -y libssl-dev zlib1g-dev libpcre3-dev libsystemd-dev build-essential gcc make wget >/dev/null 2>&1
-cd /tmp && rm -rf haproxy-2.0.33 haproxy-2.0.33.tar.gz
-if ! wget -q https://www.haproxy.org/download/2.0/src/haproxy-2.0.33.tar.gz; then print_error "Gagal unduh HAProxy 2.0.33, pakai HAProxy bawaan OS"; return 0; fi
-tar xzf haproxy-2.0.33.tar.gz && cd haproxy-2.0.33
-if ! make -j"$(nproc)" TARGET=linux-glibc USE_OPENSSL=1 USE_ZLIB=1 USE_PCRE=1 USE_SYSTEMD=1 >/dev/null 2>&1; then print_error "Build HAProxy gagal, pakai HAProxy bawaan OS"; return 0; fi
-systemctl stop haproxy 2>/dev/null
-cp haproxy /usr/sbin/haproxy && chmod +x /usr/sbin/haproxy
-systemctl daemon-reload 2>/dev/null
-haproxy -v 2>/dev/null | grep -q "2\.0" || { print_error "HAProxy hasil build bukan 2.0, install dibatalkan"; exit 1; }
-apt-mark hold haproxy 2>/dev/null
-print_success "HAProxy 2.0.33 terpasang"
+    timedatectl set-timezone Asia/Jakarta
+    export DEBIAN_FRONTEND=noninteractive
+
+    echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
+    echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
+    print_success "Directory Xray"
+
+    . /etc/os-release
+    case "${ID}" in
+        ubuntu|debian) echo "Setup Dependencies For OS Is ${PRETTY_NAME}" ;;
+        *) echo -e " Your OS Is Not Supported (${PRETTY_NAME})"; exit 1 ;;
+    esac
+
+    apt-get update -y
+
+    print_install "Menginstall HAProxy 2.0.33"
+    if haproxy -v 2>/dev/null | grep -q "version 2\.0\."; then
+        print_success "HAProxy 2.0 sudah terpasang, lewati build"
+        return 0
+    fi
+
+    # Paket bawaan OS dipasang dulu untuk systemd unit, user, dan /etc/haproxy
+    apt-get install -y haproxy >/dev/null 2>&1
+    [ -f /usr/sbin/haproxy ] && [ ! -f /root/haproxy-stock.bak ] && cp /usr/sbin/haproxy /root/haproxy-stock.bak
+
+    apt-get install -y libssl-dev zlib1g-dev libpcre3-dev libsystemd-dev \
+        build-essential gcc make wget >/dev/null 2>&1
+
+    local LOG=/root/haproxy-build.log
+    cd /tmp && rm -rf haproxy-2.0.33 haproxy-2.0.33.tar.gz
+    if ! wget -q https://www.haproxy.org/download/2.0/src/haproxy-2.0.33.tar.gz; then
+        print_error "Gagal unduh HAProxy 2.0.33, pakai HAProxy bawaan OS"
+        return 0
+    fi
+
+    tar xzf haproxy-2.0.33.tar.gz && cd haproxy-2.0.33
+    if ! make -j"$(nproc)" TARGET=linux-glibc \
+        USE_OPENSSL=1 USE_ZLIB=1 USE_PCRE=1 USE_SYSTEMD=1 USE_GETADDRINFO=1 \
+        >"$LOG" 2>&1; then
+        print_error "Build HAProxy gagal (lihat $LOG), pakai HAProxy bawaan OS"
+        return 0
+    fi
+
+    systemctl stop haproxy 2>/dev/null
+    install -m 755 haproxy /usr/sbin/haproxy
+    systemctl daemon-reload 2>/dev/null
+
+    if ! /usr/sbin/haproxy -v 2>/dev/null | grep -q "version 2\.0\."; then
+        print_error "HAProxy hasil build bukan 2.0, install dibatalkan"
+        exit 1
+    fi
+
+    apt-mark hold haproxy >/dev/null 2>&1
+    systemctl enable haproxy >/dev/null 2>&1
+    print_success "HAProxy 2.0.33 terpasang"
 }
 clear
 function nginx_install() {
