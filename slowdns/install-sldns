@@ -3,7 +3,7 @@
 # 2022 SLOWDNS
 # ===============================================
 wget https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/slowdns/slhostdns.sh && chmod +x slhostdns.sh && ./slhostdns.sh
-nameserver=$(cat /root/nsdomain)
+nameserver=$(cat /etc/xray/domain)
 apt update -y
 apt install -y python3 python3-dnslib net-tools
 apt install ncurses-utils -y
