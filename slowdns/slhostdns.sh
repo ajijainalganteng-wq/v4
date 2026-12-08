@@ -2,7 +2,11 @@
 red='\e[1;31m'
 green='\e[0;32m'
 NC='\e[0m'
-MYIP=$(wget -qO- icanhazip.com);
+MYIP=""
+for url in ipv4.icanhazip.com ifconfig.me ipinfo.io/ip; do
+    MYIP=`curl -s --max-time 5 "$url"`
+    [ -n "$MYIP" ] && break
+done
 apt install jq curl -y
 rm -rf /root/nsdomain
 rm nsdomain
