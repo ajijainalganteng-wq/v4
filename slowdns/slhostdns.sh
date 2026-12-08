@@ -1,14 +1,21 @@
 #!/bin/bash
-set -euo pipefail
-REPOS="https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/"
-ns_domain_cloudflare() {
-	DOMAIN="satsetvpn.web.id"
-	DOMAIN_PATH=$(cat /etc/xray/domain)
-	SUB=$(cat /etc/xray/domain | cut -d "." -f1)
-	SUB_DOMAIN=${SUB}."satsetvpn.web.id"
-	NS_DOMAIN="ns-${SUB_DOMAIN}"
-	CF_ID="ajijainalganteng@gmail.com"
-    CF_KEY="507d5909dab363357fd089c9ff021e51"
+red='\e[1;31m'
+green='\e[0;32m'
+NC='\e[0m'
+MYIP=$(wget -qO- icanhazip.com);
+apt install jq curl -y
+rm -rf /root/nsdomain
+rm nsdomain
+
+sub=$(</dev/urandom tr -dc a-z0-9 | head -c5)
+subsl=$(</dev/urandom tr -dc a-x0-9 | head -c5)
+DOMAIN="satsetvpn.web.id"
+DOMAIN_PATH=$(cat /etc/xray/domain)
+SUB=$(cat /etc/xray/domain | cut -d "." -f1)
+SUB_DOMAIN=${SUB}."satsetvpn.web.id"
+NS_DOMAIN="ns-${SUB_DOMAIN}"
+CF_ID="ajijainalganteng@gmail.com"
+CF_KEY="507d5909dab363357fd089c9ff021e51"
 echo "IP=""$SUB_DOMAIN" >> /var/lib/crot/subdomain.conf
 set -euo pipefail
 IP=$(wget -qO- icanhazip.com);
