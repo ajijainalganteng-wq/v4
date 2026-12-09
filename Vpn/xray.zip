@@ -562,6 +562,7 @@ EOF
 cat > /etc/rc.local <<EOF
 #!/bin/bash
 echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+sed -i '$ i\echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6' /etc/rc.local
 exit 0
 EOF
 
@@ -947,8 +948,6 @@ systemctl enable --now cron
 systemctl enable --now haproxy
 systemctl enable --now netfilter-persistent
 systemctl enable --now ws
-systemctl enable --now client
-systemctl enable --now server
 systemctl enable --now fail2ban
 systemctl enable --now udp-custom
 systemctl enable --NOW noobzvpns
