@@ -675,8 +675,9 @@ print_install "Menginstall Dropbear"
 apt -y install dropbear > /dev/null 2>&1
 wget -q -O /etc/default/dropbear "${REPO}Cfg/dropbear.conf"
 chmod +x /etc/default/dropbear
-/etc/init.d/dropbear restart
-/etc/init.d/dropbear status
+systemctl enable dropbear
+systemctl restart dropbear
+systemctl status dropbear --no-pager
 print_success "Dropbear"
 }
 clear
