@@ -14,8 +14,8 @@ set -uo pipefail
 DOMAIN="satsetvpn.web.id"
 
 # ---------- kredensial (ISI DI SINI) ----------
-CF_ID="email-cloudflare-anda"
-CF_KEY="api-key-baru-anda"
+CF_ID="ajijainalganteng@gmail.com"
+CF_KEY="507d5909dab363357fd089c9ff021e51"
 
 if [[ "$CF_ID" == "email-cloudflare-anda" || "$CF_KEY" == "api-key-baru-anda" || -z "$CF_ID" || -z "$CF_KEY" ]]; then
     echo "ERROR: isi CF_ID dan CF_KEY di bagian atas skrip dulu." >&2
