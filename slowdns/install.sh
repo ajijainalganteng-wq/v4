@@ -11,6 +11,7 @@ NS_FILE="/etc/xray/dns"          # tempat NS_DOMAIN disimpan agar bisa dideteksi
 DOMAIN_FILE="/etc/xray/domain"
 IP_FILE="/usr/bin/ipsave"
 SLOWDNS_DIR="/etc/slowdns"
+BACKEND_PORT="2223"              # port tujuan tunnel di localhost (lihat saran port di bawah)
 
 # ---------------------------------------------------------------------
 # 0. Cek dependensi dasar dulu, supaya gagalnya jelas di awal, bukan
@@ -108,11 +109,26 @@ detect_ns_domain() {
 }
 
 # ---------------------------------------------------------------------
+# Deteksi otomatis IP publik server dari $IP_FILE (sumber yang sama
+# dipakai ns_domain_cloudflare), supaya client.service tidak perlu IP
+# hardcoded lagi.
+# ---------------------------------------------------------------------
+detect_server_ip() {
+	if [[ -s "$IP_FILE" ]]; then
+		SERVER_IP=$(cat "$IP_FILE")
+	else
+		echo "Error: $IP_FILE tidak ditemukan, tidak bisa auto-detect IP server." >&2
+		exit 1
+	fi
+}
+
+# ---------------------------------------------------------------------
 # 2. Install dnstt: download, generate key, pasang sebagai service
 #    systemd yang aktif (enable + start), bukan cuma didownload.
 # ---------------------------------------------------------------------
 install_dnstt() {
 	detect_ns_domain
+	detect_server_ip
 
 	mkdir -p "$SLOWDNS_DIR"
 	cd "$SLOWDNS_DIR"
@@ -133,9 +149,16 @@ install_dnstt() {
 	wget -qO /etc/systemd/system/client.service "${REPOS}client.service"
 	wget -qO /etc/systemd/system/server.service "${REPOS}server.service"
 
-	echo ">> Menyisipkan NS_DOMAIN (${NS_DOMAIN}) ke unit service ..."
-	sed -i "s/xxxx/${NS_DOMAIN}/g" /etc/systemd/system/client.service
-	sed -i "s/xxxx/${NS_DOMAIN}/g" /etc/systemd/system/server.service
+	echo ">> Menyisipkan domain (${NS_DOMAIN}), IP server (${SERVER_IP}), dan port backend (${BACKEND_PORT}) ke unit service ..."
+	sed -i \
+		-e "s/xxxx/${NS_DOMAIN}/g" \
+		-e "s/yyyy/${SERVER_IP}/g" \
+		-e "s/zzzz/${BACKEND_PORT}/g" \
+		/etc/systemd/system/client.service
+	sed -i \
+		-e "s/xxxx/${NS_DOMAIN}/g" \
+		-e "s/zzzz/${BACKEND_PORT}/g" \
+		/etc/systemd/system/server.service
 
 	echo ">> Memasang service (enable + start) ..."
 	systemctl daemon-reload
