@@ -46,7 +46,7 @@ ns_domain_cloudflare() {
 	NS_DOMAIN="ns-${SUB}.${DOMAIN}"
 
 	local CF_ID="ajijainalganteng@gmail.com"
-	local CF_KEY="507d5909dab363357fd089c9ff021e51"
+	local CF_KEY="cfk_ZVBC9kEehWaK7jShVSqrBzvGidktF41BvKPxusM4a0895611"
 	local IP
 	IP=$(cat "$IP_FILE")
 
