@@ -85,27 +85,35 @@ ns_domain_cloudflare() {
     echo
     echo ">> Memeriksa delegasi NS..."
 
-    local ATTEMPT=0
-    local VERIFIED=0
+    
+local ATTEMPT=0
+local VERIFIED=0
 
-    while [[ $ATTEMPT -lt 12 ]]; do
-        if [[ "$(dig +short NS "$NS_DOMAIN" 2>/dev/null | grep -ixF "$DOMAIN_PATH" | head -n1)" == "$DOMAIN_PATH" ]]; then
-            VERIFIED=1
-            break
-        fi
+EXPECTED=$(echo "$DOMAIN_PATH" |
+    tr '[:upper:]' '[:lower:]' |
+    sed 's/\.$//')
 
-        ATTEMPT=$((ATTEMPT + 1))
-        echo ">> Menunggu propagasi DNS ($ATTEMPT/12)..."
-        sleep 5
-    done
+while [[ $ATTEMPT -lt 12 ]]; do
 
-    if [[ "$VERIFIED" -ne 1 ]]; then
-        echo
-        echo "Peringatan: Delegasi NS belum terdeteksi."
-        echo "Periksa kembali DNS record Cloudflare."
-        echo "Instalasi SlowDNS dihentikan."
-        exit 1
+    ACTUAL=$(dig +short NS "$NS_DOMAIN" @1.1.1.1 |
+        sed 's/\.$//' |
+        tr '[:upper:]' '[:lower:]')
+
+    if echo "$ACTUAL" | grep -Fxq "$EXPECTED"; then
+        VERIFIED=1
+        echo ">> Delegasi NS berhasil terdeteksi."
+        break
     fi
+
+    ATTEMPT=$((ATTEMPT + 1))
+    echo ">> Menunggu propagasi DNS ($ATTEMPT/12)..."
+    sleep 5
+done
+
+if [[ "$VERIFIED" -ne 1 ]]; then
+    echo "Error: Delegasi NS belum terdeteksi."
+    exit 1
+fi
 
     mkdir -p "$(dirname "$NS_FILE")"
     echo "$NS_DOMAIN" > "$NS_FILE"
