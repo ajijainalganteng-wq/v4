@@ -39,9 +39,10 @@ check_deps() {
 ns_domain_cloudflare() {
     local DOMAIN="satsetvpn.web.id"
     local DOMAIN_PATH SUB IP EXPECTED
-    local ACTUAL A_ACTUAL
+    local ACTUAL A_ACTUAL PARENT_NS
     local ATTEMPT=0
     local VERIFIED=0
+    local NS_RECORDS=""
 
     DOMAIN_PATH=$(tr -d '[:space:]' < "$DOMAIN_FILE")
     IP=$(tr -d '[:space:]' < "$IP_FILE")
@@ -80,59 +81,87 @@ ns_domain_cloudflare() {
     echo "Type      : NS"
     echo "Name      : ns-$SUB"
     echo "Nameserver: $DOMAIN_PATH"
+    echo "Proxy     : DNS Only"
     echo "----------------------------------------------"
-    echo
-    echo "Jangan gunakan Proxy (DNS Only)."
     echo
     echo "Buka: https://dash.cloudflare.com/"
     echo "Pilih domain: $DOMAIN"
     echo "Masuk DNS > Records."
-    echo "Pastikan kedua record di atas sudah tersedia."
+    echo "Pastikan kedua record sudah tersedia."
     echo
 
     read -r -p "Tekan ENTER jika DNS sudah disimpan di Cloudflare..."
 
     echo
-    echo ">> Memulai verifikasi DNS publik..."
-    echo ">> Nameserver yang diharapkan: $EXPECTED"
+    echo ">> Memulai verifikasi authoritative DNS..."
+    echo ">> NS yang diharapkan: $EXPECTED"
     echo
 
-    while [[ "$ATTEMPT" -lt 24 ]]; do
+    while [[ "$ATTEMPT" -lt 12 ]]; do
 
-        ACTUAL=$(dig +short NS "$NS_DOMAIN" @1.1.1.1 2>/dev/null |
-            sed 's/\.$//' |
-            tr '[:upper:]' '[:lower:]')
+        NS_RECORDS=""
 
-        A_ACTUAL=$(dig +short A "$DOMAIN_PATH" @1.1.1.1 2>/dev/null)
+        # Ambil authoritative nameserver zona induk
+        for PARENT_NS in $(dig +short NS "$DOMAIN" @1.1.1.1); do
 
-        if echo "$ACTUAL" | grep -Fxq "$EXPECTED" &&
-           echo "$A_ACTUAL" | grep -Fxq "$IP"; then
-            VERIFIED=1
+            ACTUAL=$(dig +norecurse NS "$NS_DOMAIN" \
+                @"$PARENT_NS" +noall +answer +authority 2>/dev/null |
+                awk '$4 == "NS" {
+                    gsub(/\.$/, "", $5)
+                    print tolower($5)
+                }')
+
+            NS_RECORDS+="${ACTUAL}"$'\n'
+
+            if echo "$ACTUAL" | grep -Fxq "$EXPECTED"; then
+                VERIFIED=1
+                break
+            fi
+        done
+
+        if [[ "$VERIFIED" -eq 1 ]]; then
             break
         fi
 
         ATTEMPT=$((ATTEMPT + 1))
-
-        echo ">> Menunggu DNS propagasi..."
-        echo ">> Percobaan: $ATTEMPT/24"
+        echo ">> Menunggu publikasi DNS ($ATTEMPT/12)..."
         sleep 5
     done
 
+    # Periksa apakah delegasi ditemukan
     if [[ "$VERIFIED" -ne 1 ]]; then
         echo
         echo "=============================================="
-        echo "          VERIFIKASI DNS GAGAL"
+        echo "          VERIFIKASI NS GAGAL"
         echo "=============================================="
         echo
-        echo "NS terdeteksi : ${ACTUAL:-Belum ditemukan}"
-        echo "A terdeteksi  : ${A_ACTUAL:-Belum ditemukan}"
         echo "NS diharapkan : $EXPECTED"
-        echo "IP diharapkan : $IP"
+        echo "NS ditemukan  : ${NS_RECORDS:-Belum ditemukan}"
         echo
-        echo "Periksa kembali DNS record Cloudflare."
+        echo "Periksa kembali NS record Cloudflare."
         return 1
     fi
 
+    echo ">> Record NS berhasil ditemukan."
+
+    # Periksa IP domain target
+    A_ACTUAL=$(dig +short A "$EXPECTED" @1.1.1.1 2>/dev/null |
+        tr -d '\r')
+
+    if ! echo "$A_ACTUAL" | grep -Fxq "$IP"; then
+        echo
+        echo "=============================================="
+        echo "          VERIFIKASI IP GAGAL"
+        echo "=============================================="
+        echo
+        echo "IP diharapkan : $IP"
+        echo "IP ditemukan  : ${A_ACTUAL:-Belum ditemukan}"
+        echo
+        echo "Periksa A record domain di Cloudflare."
+        return 1
+    fi
+
+    # Simpan domain NS setelah kedua pemeriksaan berhasil
     mkdir -p "$(dirname "$NS_FILE")"
     printf '%s\n' "$NS_DOMAIN" > "$NS_FILE"
 
@@ -142,8 +171,10 @@ ns_domain_cloudflare() {
     echo "=============================================="
     echo
     echo "NS_DOMAIN : $NS_DOMAIN"
+    echo "TARGET    : $EXPECTED"
     echo "SERVER IP : $IP"
-    echo "Disimpan  : $NS_FILE"
+    echo "STATUS    : VERIFIED"
+    echo "DISIMPAN  : $NS_FILE"
     echo
 }
 
