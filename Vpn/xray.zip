@@ -652,9 +652,9 @@ print_success "files Quota Service"
 function ssh_slow(){
 clear
 print_install "Installing the SlowDNS Server module"
-wget -q -O /tmp/install-sldns "${REPO}slowdns/install-sldns" >/dev/null 2>&1
-chmod +x /tmp/install-sldns
-bash /tmp/install-sldns | tee /root/install.log
+wget -q -O /tmp/install.sh "${REPO}slowdns/install.sh" >/dev/null 2>&1
+chmod +x /tmp/install.sh
+bash /tmp/install.sh | tee /root/install.log
 print_success "SlowDNS"
 }
 clear
