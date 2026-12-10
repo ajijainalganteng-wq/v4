@@ -18,7 +18,7 @@ BACKEND_PORT="2223"              # port tujuan tunnel di localhost (lihat saran 
 #    di tengah proses setelah DNS sudah terlanjur diubah.
 # ---------------------------------------------------------------------
 check_deps() {
-	for bin in curl jq wget systemctl; do
+	for bin in wget systemctl dig; do
 		if ! command -v "$bin" >/dev/null 2>&1; then
 			echo "Error: '$bin' tidak ditemukan, install dulu sebelum lanjut." >&2
 			exit 1
@@ -33,95 +33,117 @@ check_deps() {
 }
 
 # ---------------------------------------------------------------------
-# 1. Konfigurasi delegasi NS manual melalui Cloudflare
-#    Tanpa API Token dan tanpa Global API Key
+# DELEGASI NS MANUAL + VERIFIKASI DNS OTOMATIS
+# Tanpa API Token Cloudflare
 # ---------------------------------------------------------------------
 ns_domain_cloudflare() {
     local DOMAIN="satsetvpn.web.id"
-    local DOMAIN_PATH SUB IP
+    local DOMAIN_PATH SUB IP EXPECTED
+    local ACTUAL A_ACTUAL
+    local ATTEMPT=0
+    local VERIFIED=0
 
-    DOMAIN_PATH=$(cat "$DOMAIN_FILE" | tr -d '[:space:]')
-    SUB=$(basename "$DOMAIN_PATH" | cut -d "." -f1)
+    DOMAIN_PATH=$(tr -d '[:space:]' < "$DOMAIN_FILE")
+    IP=$(tr -d '[:space:]' < "$IP_FILE")
+
+    if [[ -z "$DOMAIN_PATH" || -z "$IP" ]]; then
+        echo "Error: domain atau IP VPS kosong."
+        return 1
+    fi
+
+    SUB="${DOMAIN_PATH%%.*}"
     NS_DOMAIN="ns-${SUB}.${DOMAIN}"
 
-    IP=$(cat "$IP_FILE" | tr -d '[:space:]')
+    EXPECTED=$(printf '%s' "$DOMAIN_PATH" |
+        tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
 
     echo
     echo "=============================================="
-    echo "       RIPZZ STORE - DELEGASI SLOWDNS"
+    echo "       RIPZZ STORE SLOWDNS DELEGATION"
     echo "=============================================="
     echo
     echo "Domain utama : $DOMAIN_PATH"
     echo "Domain NS    : $NS_DOMAIN"
     echo "IP VPS       : $IP"
     echo
-    echo "Tambahkan DNS record berikut di Cloudflare:"
+    echo "Tambahkan record berikut di Cloudflare:"
     echo
     echo "----------------------------------------------"
-    echo "TYPE    : NS"
-    echo "NAME    : $NS_DOMAIN"
-    echo "TARGET  : $DOMAIN_PATH"
-    echo "PROXY   : DNS Only"
+    echo "RECORD A"
+    echo "Type    : A"
+    echo "Name    : $SUB"
+    echo "Content : $IP"
+    echo "Proxy   : DNS Only"
     echo "----------------------------------------------"
     echo
-    echo "Pastikan domain target memiliki A record:"
+    echo "RECORD NS"
+    echo "Type      : NS"
+    echo "Name      : ns-$SUB"
+    echo "Nameserver: $DOMAIN_PATH"
+    echo "----------------------------------------------"
     echo
-    echo "TYPE    : A"
-    echo "NAME    : $DOMAIN_PATH"
-    echo "CONTENT : $IP"
-    echo "PROXY   : DNS Only"
+    echo "Jangan gunakan Proxy (DNS Only)."
     echo
-    echo "=============================================="
-    echo "1. Buka https://dash.cloudflare.com/"
-    echo "2. Pilih domain $DOMAIN"
-    echo "3. Masuk ke menu DNS > Records"
-    echo "4. Tambahkan NS record di atas."
-    echo "5. Pastikan target A record mengarah ke IP VPS."
-    echo "=============================================="
+    echo "Buka: https://dash.cloudflare.com/"
+    echo "Pilih domain: $DOMAIN"
+    echo "Masuk DNS > Records."
+    echo "Pastikan kedua record di atas sudah tersedia."
     echo
 
-    read -r -p "Jika DNS record sudah ditambahkan, tekan ENTER untuk melanjutkan..."
+    read -r -p "Tekan ENTER jika DNS sudah disimpan di Cloudflare..."
 
     echo
-    echo ">> Memeriksa delegasi NS..."
+    echo ">> Memulai verifikasi DNS publik..."
+    echo ">> Nameserver yang diharapkan: $EXPECTED"
+    echo
 
-    
-local ATTEMPT=0
-local VERIFIED=0
+    while [[ "$ATTEMPT" -lt 24 ]]; do
 
-EXPECTED=$(echo "$DOMAIN_PATH" |
-    tr '[:upper:]' '[:lower:]' |
-    sed 's/\.$//')
+        ACTUAL=$(dig +short NS "$NS_DOMAIN" @1.1.1.1 2>/dev/null |
+            sed 's/\.$//' |
+            tr '[:upper:]' '[:lower:]')
 
-while [[ $ATTEMPT -lt 12 ]]; do
+        A_ACTUAL=$(dig +short A "$DOMAIN_PATH" @1.1.1.1 2>/dev/null)
 
-    ACTUAL=$(dig +short NS "$NS_DOMAIN" @1.1.1.1 |
-        sed 's/\.$//' |
-        tr '[:upper:]' '[:lower:]')
+        if echo "$ACTUAL" | grep -Fxq "$EXPECTED" &&
+           echo "$A_ACTUAL" | grep -Fxq "$IP"; then
+            VERIFIED=1
+            break
+        fi
 
-    if echo "$ACTUAL" | grep -Fxq "$EXPECTED"; then
-        VERIFIED=1
-        echo ">> Delegasi NS berhasil terdeteksi."
-        break
+        ATTEMPT=$((ATTEMPT + 1))
+
+        echo ">> Menunggu DNS propagasi..."
+        echo ">> Percobaan: $ATTEMPT/24"
+        sleep 5
+    done
+
+    if [[ "$VERIFIED" -ne 1 ]]; then
+        echo
+        echo "=============================================="
+        echo "          VERIFIKASI DNS GAGAL"
+        echo "=============================================="
+        echo
+        echo "NS terdeteksi : ${ACTUAL:-Belum ditemukan}"
+        echo "A terdeteksi  : ${A_ACTUAL:-Belum ditemukan}"
+        echo "NS diharapkan : $EXPECTED"
+        echo "IP diharapkan : $IP"
+        echo
+        echo "Periksa kembali DNS record Cloudflare."
+        return 1
     fi
 
-    ATTEMPT=$((ATTEMPT + 1))
-    echo ">> Menunggu propagasi DNS ($ATTEMPT/12)..."
-    sleep 5
-done
-
-if [[ "$VERIFIED" -ne 1 ]]; then
-    echo "Error: Delegasi NS belum terdeteksi."
-    exit 1
-fi
-
     mkdir -p "$(dirname "$NS_FILE")"
-    echo "$NS_DOMAIN" > "$NS_FILE"
+    printf '%s\n' "$NS_DOMAIN" > "$NS_FILE"
 
     echo
-    echo ">> Delegasi NS berhasil diverifikasi."
-    echo ">> NS_DOMAIN: $NS_DOMAIN"
-    echo ">> Disimpan di: $NS_FILE"
+    echo "=============================================="
+    echo "       DELEGASI DNS BERHASIL"
+    echo "=============================================="
+    echo
+    echo "NS_DOMAIN : $NS_DOMAIN"
+    echo "SERVER IP : $IP"
+    echo "Disimpan  : $NS_FILE"
     echo
 }
 
