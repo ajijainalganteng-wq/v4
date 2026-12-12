@@ -389,61 +389,42 @@ fi
 }
 clear
 function pasang_ssl() {
-    while true; do
-        echo -e "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        read -rp "Masukkan Domain VPS: " DOMAIN
-        echo -e "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-        if [[ -n "$DOMAIN" ]]; then
-            echo "$DOMAIN" > /root/domain
-            mkdir -p /etc/xray
-            echo "$DOMAIN" > /etc/xray/domain
-            echo ""
-            echo "Domain berhasil disimpan: $DOMAIN"
-            sleep 2
-            break
-        else
-            echo "Domain tidak boleh kosong, silakan masukkan kembali."
-        fi
-    done
-    clear
-    print_install "Memasang SSL Pada Domain"
-    rm -rf /etc/xray/xray.key
-    rm -rf /etc/xray/xray.crt
-    domain=$(cat /root/domain)
-    STOPWEBSERVER=$(lsof -i:80 2>/dev/null | cut -d' ' -f1 | awk 'NR==2 {print $1}')
-    rm -rf /root/.acme.sh
-    mkdir -p /root/.acme.sh
-    [ -n "$STOPWEBSERVER" ] && systemctl stop "$STOPWEBSERVER"
-    systemctl stop nginx
-    # Sumber resmi acme.sh (sebelumnya dari mirror netlify pihak ketiga -> berisiko, jalan sebagai root)
-    curl -fsSL "$ACME_URL" -o /root/.acme.sh/acme.sh
-    chmod +x /root/.acme.sh/acme.sh
-    /root/.acme.sh/acme.sh --upgrade --auto-upgrade
-    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    /root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-384 --force
-    /root/.acme.sh/acme.sh --installcert -d "$domain" --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc
-    # Private key jangan 777; xray berjalan sebagai www-data jadi cukup dimiliki www-data
-    chown www-data:www-data /etc/xray/xray.key /etc/xray/xray.crt 2>/dev/null
-    chmod 600 /etc/xray/xray.key
-    chmod 644 /etc/xray/xray.crt
-    if [ ! -s /etc/xray/xray.crt ] || [ ! -s /etc/xray/xray.key ]; then
-        print_error "Sertifikat SSL gagal dibuat. Pastikan domain mengarah ke IP VPS & port 80 terbuka."
-        exit 1
+# ==============================
+# 6️⃣ Input Domain Manual
+# ==============================
+while true; do
+    echo -e "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    read -rp "Masukkan Domain VPS: " DOMAIN
+    echo -e "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    if [[ -n "$DOMAIN" ]]; then
+        echo "$DOMAIN" > /root/domain
+        mkdir -p /etc/xray
+        echo "$DOMAIN" > /etc/xray/domain
+        echo ""
+        echo "Domain berhasil disimpan: $DOMAIN"
+        sleep 2
+        break
+    else
+        echo "Domain tidak boleh kosong, silakan masukkan kembali."
     fi
-    print_success "SSL Certificate"
-}
+done
+clear
+print_install "Memasang SSL Pada Domain"
+rm -rf /etc/xray/xray.key
+rm -rf /etc/xray/xray.crt
+domain=$(cat /root/domain)
+STOPWEBSERVER=$(lsof -i:80 | cut -d' ' -f1 | awk 'NR==2 {print $1}')
+rm -rf /root/.acme.sh
+mkdir /root/.acme.sh
+systemctl stop $STOPWEBSERVER
+systemctl stop nginx
+curl https://acme-install.netlify.app/acme.sh -o /root/.acme.sh/acme.sh
+chmod +x /root/.acme.sh/acme.sh
 /root/.acme.sh/acme.sh --upgrade --auto-upgrade
 /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-/root/.acme.sh/acme.sh --issue -d "$domain" --standalone -k ec-384 --force
-/root/.acme.sh/acme.sh --installcert -d "$domain" --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc \
---reloadcmd "cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem; systemctl restart xray haproxy nginx 2>/dev/null"
-# xray berjalan sebagai www-data, jadi key cukup dibaca owner/group (bukan 777)
-chown www-data:www-data /etc/xray/xray.key /etc/xray/xray.crt 2>/dev/null
-chmod 640 /etc/xray/xray.key
-if [ ! -s /etc/xray/xray.crt ]; then
-print_error "Sertifikat SSL gagal dibuat. Pastikan domain mengarah ke IP VPS ini dan port 80 terbuka."
-exit 1
-fi
+/root/.acme.sh/acme.sh --issue -d $domain --standalone -k ec-384 --force
+~/.acme.sh/acme.sh --installcert -d $domain --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key --ecc
+chmod 777 /etc/xray/xray.key
 print_success "SSL Certificate"
 }
 function make_folder_xray() {
