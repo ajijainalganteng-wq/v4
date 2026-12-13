@@ -902,8 +902,10 @@ print_success "UDP-CUSTOM BY ARISCTUNNEL V4"
 function ins_restart(){
 clear
 print_install "Restarting  All Packet"
+systemctl daemon-reload
 systemctl restart nginx
-systemctl restart openvpn
+systemctl restart openvpn-server@server-tcp
+systemctl restart openvpn-server@server-udp
 systemctl restart ssh 2>/dev/null || systemctl restart sshd
 systemctl restart dropbear
 systemctl restart fail2ban
@@ -911,7 +913,6 @@ systemctl restart vnstat
 systemctl restart haproxy
 systemctl restart cron
 systemctl restart zivpn 2>/dev/null || true
-systemctl daemon-reload
 systemctl start netfilter-persistent
 systemctl enable --now nginx
 systemctl enable --now xray
