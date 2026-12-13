@@ -917,7 +917,8 @@ systemctl enable --now nginx
 systemctl enable --now xray
 systemctl enable --now rc-local
 systemctl enable --now dropbear
-systemctl enable --now openvpn
+systemctl enable --now openvpn-server@server-tcp
+systemctl enable --now openvpn-server@server-udp
 systemctl enable --now cron
 systemctl enable --now haproxy
 systemctl enable --now netfilter-persistent
