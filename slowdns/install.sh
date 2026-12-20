@@ -6,8 +6,9 @@ SCRIPT_FILE="$WORK_DIR/$(basename -- "${BASH_SOURCE[0]}")"
 SYSTEMD_DIR=/etc/systemd/system
 SERVICE=slowdns.service
 ENV_FILE="$WORK_DIR/slowdns.env"
-KEY_FILE="$WORK_DIR/server.key"
-BINARY=""
+KEY_FILE=/etc/slowdns/server.key
+PUB_FILE=/etc/slowdns/server.pub
+BINARY=/usr/local/bin/dnstt-server
 UDP_ADDR=""
 DOMAIN=""
 UPSTREAM=127.0.0.1:22
@@ -35,9 +36,10 @@ Examples:
   sudo bash $SCRIPT_FILE install
   sudo bash $SCRIPT_FILE uninstall
 
-Place the slowdns binary beside this installer. Linux with systemd is required.
+Requires the official DNSTT server executable at /usr/local/bin/dnstt-server.
+Linux with systemd is required.
 Settings: $ENV_FILE
-Keys:     $WORK_DIR/server.key and $WORK_DIR/server.pub
+Keys:     $KEY_FILE and $PUB_FILE
 
 The first install asks for the listener IP, UDP port (53), domain, and upstream.
 Use auto (default) for available IPv4 and IPv6, or enter one VPS IP address.
@@ -103,15 +105,20 @@ read_config() {
 		case "$value" in \"*\"|\'*\') value="${value:1:${#value}-2}" ;; esac
 		case "$value" in *[\"\'\\\$\`%]*|*[[:cntrl:]]*) fail "Unsupported value for $name; configuration was not changed" ;; esac
 		case "$name" in
-			SLOWDNS_BINARY) BINARY="$value" ;; SLOWDNS_UDP_ADDR) UDP_ADDR="$value" ;;
+			SLOWDNS_BINARY)
+                case "$value" in
+                    ""|slowdns|slowdns-*|dnstt-server|/usr/local/bin/dnstt-server) BINARY=/usr/local/bin/dnstt-server ;;
+                    *) fail "Unsupported server executable in configuration" ;;
+                esac ;; SLOWDNS_UDP_ADDR) UDP_ADDR="$value" ;;
 			SLOWDNS_DOMAIN) DOMAIN="$value" ;; SLOWDNS_UPSTREAM_ADDR) UPSTREAM="$value" ;;
 			SLOWDNS_PRIVKEY_FILE) KEY_FILE="$value" ;; SLOWDNS_EXTRA_ARGS) EXTRA_ARGS="$value" ;;
 			SLOWDNS_DIRECT_IPV4) DIRECT_IP="$value" ;; SLOWDNS_DIRECT_INTERFACE) INTERFACE="$value" ;;
 			SLOWDNS_DIRECT_BINDINGS) DIRECT_BINDINGS="$value" ;;
 		esac
 	done < "$ENV_FILE"
-	case "$KEY_FILE" in /*) ;; *) KEY_FILE="$WORK_DIR/$KEY_FILE" ;; esac
-	[ -s "$KEY_FILE" ] || fail "The existing private key is missing or empty; no replacement was created"
+    case "$KEY_FILE" in /*) ;; *) KEY_FILE="$WORK_DIR/$KEY_FILE" ;; esac
+    PUB_FILE="${KEY_FILE%/*}/server.pub"
+    [ -s "$KEY_FILE" ] || fail "The existing private key is missing or empty; no replacement was created"
 }
 
 new_config() {
@@ -164,21 +171,9 @@ prepare_listener() {
 }
 
 resolve_binary() {
-	local arch
-	if [ -z "$BINARY" ]; then
-		BINARY=slowdns
-		if [ ! -f "$WORK_DIR/$BINARY" ]; then
-			case "$(uname -m)" in
-				x86_64) arch=amd64 ;; i?86) arch=386 ;; aarch64|arm64) arch=arm64 ;; armv7l) arch=arm ;;
-				*) fail "Unsupported Linux architecture" ;;
-			esac
-			BINARY="slowdns-$arch"
-		fi
-	fi
-	case "$BINARY" in slowdns|slowdns-386|slowdns-amd64|slowdns-arm|slowdns-arm64) ;;
-		*) fail "Use a slowdns binary that matches the VPS architecture" ;;
-	esac
-	[ -f "$WORK_DIR/$BINARY" ] || fail "Place the slowdns binary for your VPS architecture beside the installer"
+    BINARY=/usr/local/bin/dnstt-server
+    [ -x "$BINARY" ] || fail "DNSTT server executable not found or not executable: $BINARY"
+    "$BINARY" -h >/dev/null 2>&1 || fail "The executable at $BINARY is not a working DNSTT server"
 }
 
 check_endpoint() {
@@ -199,20 +194,23 @@ check_config() {
 	for label in "${labels[@]}"; do
 		[[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || fail "Invalid domain label"
 	done
-	[[ "$KEY_FILE" == "$WORK_DIR/"* && "$KEY_FILE" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail "Keep the private key in the installation folder"
-	case "$KEY_FILE" in */../*) fail "Invalid private key path" ;; esac
+    [[ "$KEY_FILE" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail "Invalid private key path"
+    case "$KEY_FILE" in */../*|*/..) fail "Invalid private key path" ;; esac
+    [[ "$KEY_FILE" == "$WORK_DIR/"* || "$KEY_FILE" == /etc/slowdns/server.key ]] ||
+        fail "Keep the private key at /etc/slowdns/server.key or inside the installer folder"
 	case " $EXTRA_ARGS " in *" -udp"*|*" --udp"*|*" -privkey"*|*" --privkey"*|*" -gen-key"*|*" --gen-key"*)
 		fail "Set the listener and private key in their own fields, not in SLOWDNS_EXTRA_ARGS" ;;
 	esac
-	if [ -e "$KEY_FILE" ]; then
-		[ -s "$KEY_FILE" ] || fail "The private key is empty; the file was not changed"
-	elif [ -e "$WORK_DIR/server.pub" ]; then
-		fail "The public key exists without its private key; the key pair was not replaced"
-	fi
+    if [ -e "$KEY_FILE" ]; then
+        [ -s "$KEY_FILE" ] || fail "The private key is empty; the file was not changed"
+        [ -s "$PUB_FILE" ] || fail "The public key is missing beside the private key; refusing to replace the key pair"
+    elif [ -e "$PUB_FILE" ]; then
+        fail "The public key exists without its private key; the key pair was not replaced"
+    fi
 }
 
 exec_start() {
-	printf 'ExecStart=%s/%s -udp ${SLOWDNS_UDP_ADDR} -privkey-file ${SLOWDNS_PRIVKEY_FILE} $SLOWDNS_EXTRA_ARGS ${SLOWDNS_DOMAIN} ${SLOWDNS_UPSTREAM_ADDR}\n' "$WORK_DIR" "$BINARY"
+    printf 'ExecStart=%s -udp ${SLOWDNS_UDP_ADDR} -privkey-file ${SLOWDNS_PRIVKEY_FILE} $SLOWDNS_EXTRA_ARGS ${SLOWDNS_DOMAIN} ${SLOWDNS_UPSTREAM_ADDR}\n' "$BINARY"
 }
 
 network_hooks() {
@@ -335,11 +333,15 @@ network_hook() {
 }
 
 write_files() {
-	if [ ! -f "$KEY_FILE" ]; then
-		"$WORK_DIR/$BINARY" -gen-key -privkey-file "$TEMP_DIR/server.key" -pubkey-file "$TEMP_DIR/server.pub"
-		install -m 0600 "$TEMP_DIR/server.key" "$KEY_FILE"
-		install -m 0644 "$TEMP_DIR/server.pub" "$WORK_DIR/server.pub"
-	fi
+    install -d -m 0755 "${KEY_FILE%/*}"
+    if [ ! -f "$KEY_FILE" ]; then
+        "$BINARY" -gen-key -privkey-file "$TEMP_DIR/server.key" -pubkey-file "$TEMP_DIR/server.pub"
+        install -m 0600 "$TEMP_DIR/server.key" "$KEY_FILE"
+        install -m 0644 "$TEMP_DIR/server.pub" "$PUB_FILE"
+    else
+        chmod 0600 "$KEY_FILE"
+        chmod 0644 "$PUB_FILE"
+    fi
 	if [ ! -f "$ENV_FILE" ]; then
 		cat > "$TEMP_DIR/environment" <<EOF
 SLOWDNS_BINARY="$BINARY"
@@ -412,9 +414,14 @@ family_listener() {
 install_service() {
 	check_owned_files "$WORK_DIR" "$SCRIPT_FILE" "$ENV_FILE"
 	check_unit
-	if [ -f "$ENV_FILE" ]; then read_config; else new_config; fi
-	resolve_binary
-	check_owned_files "$WORK_DIR/$BINARY" "$KEY_FILE" "$WORK_DIR/server.pub"
+    if [ -f "$ENV_FILE" ]; then
+        read_config
+    else
+        new_config
+        PUB_FILE="${KEY_FILE%/*}/server.pub"
+    fi
+    resolve_binary
+    check_owned_files "$BINARY" "$KEY_FILE" "$PUB_FILE"
 	check_config
 	prepare_listener
 	check_runtime
@@ -422,7 +429,7 @@ install_service() {
 	TEMP_DIR="$(mktemp -d "$WORK_DIR/.slowdns-install.XXXXXX")"
 	trap 'rm -rf -- "$TEMP_DIR"' EXIT
 	trap 'exit 1' HUP INT TERM
-	chmod 0755 "$WORK_DIR/$BINARY"
+	chmod 0755 "$BINARY"
 	write_files
 	systemctl enable "$SERVICE"
 	systemctl restart "$SERVICE"
