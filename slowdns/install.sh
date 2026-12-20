@@ -163,66 +163,22 @@ prepare_listener() {
 	[ "$port" != 53 ] || DIRECT_BINDINGS="$LISTENER_BINDINGS"
 }
 
-install_go() {
-    local version=1.24.4 arch goarch archive url
-
-    if command -v go >/dev/null 2>&1; then
-        if go version | grep -q "go${version}"; then
-            printf 'Go %s sudah terpasang.\n' "$version"
-            return 0
-        fi
-    fi
-
-    case "$(uname -m)" in
-        x86_64) goarch=amd64 ;;
-        aarch64|arm64) goarch=arm64 ;;
-        armv7l) goarch=armv6l ;;
-        i?86) fail "Arsitektur Go 386 belum dikonfigurasi" ;;
-        *) fail "Arsitektur VPS tidak didukung Go" ;;
-    esac
-
-    archive="go${version}.linux-${goarch}.tar.gz"
-    url="https://go.dev/dl/${archive}"
-
-    command -v curl >/dev/null 2>&1 ||
-        fail "curl belum tersedia"
-
-    command -v tar >/dev/null 2>&1 ||
-        fail "tar belum tersedia"
-
-    printf 'Mengunduh Go %s...\n' "$version"
-
-    curl -fL "$url" -o "$TEMP_DIR/$archive" ||
-        fail "Gagal mengunduh Go"
-
-    rm -rf /usr/local/go
-    tar -C /usr/local -xzf "$TEMP_DIR/$archive" ||
-        fail "Gagal mengekstrak Go"
-
-    export PATH="/usr/local/go/bin:$PATH"
-    export GOTOOLCHAIN=local
-
-    go version ||
-        fail "Instalasi Go gagal"
-
-    printf 'Go %s berhasil dipasang.\n' "$version"
-}
-
 resolve_binary() {
-    BINARY=dnstt-server
-
-    if [ ! -x "$WORK_DIR/$BINARY" ]; then
-        install_go
-
-        printf 'Membangun DNSTT server resmi...\n'
-
-        GOBIN="$WORK_DIR" GOTOOLCHAIN=local \
-            /usr/local/go/bin/go install \
-            www.bamsoftware.com/git/dnstt.git/dnstt-server@v1.20260501.0
-
-        [ -x "$WORK_DIR/$BINARY" ] ||
-            fail "Gagal membangun DNSTT server resmi"
-    fi
+	local arch
+	if [ -z "$BINARY" ]; then
+		BINARY=slowdns
+		if [ ! -f "$WORK_DIR/$BINARY" ]; then
+			case "$(uname -m)" in
+				x86_64) arch=amd64 ;; i?86) arch=386 ;; aarch64|arm64) arch=arm64 ;; armv7l) arch=arm ;;
+				*) fail "Unsupported Linux architecture" ;;
+			esac
+			BINARY="slowdns-$arch"
+		fi
+	fi
+	case "$BINARY" in slowdns|slowdns-386|slowdns-amd64|slowdns-arm|slowdns-arm64) ;;
+		*) fail "Use a slowdns binary that matches the VPS architecture" ;;
+	esac
+	[ -f "$WORK_DIR/$BINARY" ] || fail "Place the slowdns binary for your VPS architecture beside the installer"
 }
 
 check_endpoint() {
@@ -453,105 +409,26 @@ family_listener() {
 		} END {exit !ok}'
 }
 
-open_udp_firewall() {
-    local port="$1"
-
-    printf '\n===== PEMERIKSAAN FIREWALL UDP %s =====\n' "$port"
-
-    if command -v ufw >/dev/null 2>&1 &&
-       ufw status 2>/dev/null | grep -q '^Status: active'; then
-
-        if ufw status 2>/dev/null | grep -Eq "${port}/udp[[:space:]]+ALLOW"; then
-            printf 'UDP %s sudah diizinkan oleh UFW.\n' "$port"
-        else
-            ufw allow "$port/udp" ||
-                fail "Gagal membuka UDP $port melalui UFW"
-            printf 'UDP %s berhasil dibuka melalui UFW.\n' "$port"
-        fi
-
-    elif command -v firewall-cmd >/dev/null 2>&1 &&
-         firewall-cmd --state >/dev/null 2>&1; then
-
-        if firewall-cmd --query-port="$port/udp" >/dev/null 2>&1; then
-            printf 'UDP %s sudah diizinkan oleh Firewalld.\n' "$port"
-        else
-            firewall-cmd --permanent --add-port="$port/udp" ||
-                fail "Gagal membuka UDP $port melalui Firewalld"
-            firewall-cmd --reload ||
-                fail "Gagal memuat ulang Firewalld"
-        fi
-
-    else
-        command -v iptables >/dev/null 2>&1 ||
-            fail "iptables tidak ditemukan"
-
-        if ! iptables -w 5 -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; then
-            iptables -w 5 -I INPUT 1 -p udp --dport "$port" -j ACCEPT ||
-                fail "Gagal membuka UDP $port melalui iptables"
-        fi
-
-        if command -v ip6tables >/dev/null 2>&1; then
-            if ! ip6tables -w 5 -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null; then
-                ip6tables -w 5 -I INPUT 1 -p udp --dport "$port" -j ACCEPT ||
-                    fail "Gagal membuka UDP $port melalui ip6tables"
-            fi
-        fi
-
-        if command -v netfilter-persistent >/dev/null 2>&1; then
-            netfilter-persistent save ||
-                fail "Gagal menyimpan aturan firewall"
-        else
-            printf 'PERINGATAN: Aturan iptables belum tersimpan permanen.\n'
-        fi
-
-        printf 'UDP %s berhasil diizinkan melalui iptables.\n' "$port"
-    fi
-
-    printf 'Pemeriksaan firewall selesai.\n\n'
-}
-
 install_service() {
-    check_owned_files "$WORK_DIR" "$SCRIPT_FILE" "$ENV_FILE"
-    check_unit
-
-    if [ -f "$ENV_FILE" ]; then
-        read_config
-    else
-        new_config
-    fi
-
-    check_config
-    prepare_listener
-    check_runtime
-
-    # Periksa port sebelum mengunduh dan membangun binary.
-    check_port
-
-    # Buka firewall sesuai port listener.
-    open_udp_firewall "${UDP_ADDR##*:}"
-
-    # Ambil dan bangun DNSTT resmi jika belum tersedia.
-    resolve_binary
-
-    check_owned_files "$WORK_DIR/$BINARY" "$KEY_FILE" "$WORK_DIR/server.pub"
-
-    TEMP_DIR="$(mktemp -d "$WORK_DIR/.slowdns-install.XXXXXX")"
-    trap 'rm -rf -- "$TEMP_DIR"' EXIT
-    trap 'exit 1' HUP INT TERM
-
-    chmod 0755 "$WORK_DIR/$BINARY"
-
-    write_files
-
-    systemctl enable "$SERVICE"
-    systemctl restart "$SERVICE"
-
-    verify_listener
-
-    printf 'SlowDNS is running: %s\nConfiguration: %s\nPublic key: %s/server.pub\n' \
-        "$UDP_ADDR" "$ENV_FILE" "$WORK_DIR"
-
-    printf '%s\n' 'Check your DNS delegation, then try connecting from HTTP Custom.'
+	check_owned_files "$WORK_DIR" "$SCRIPT_FILE" "$ENV_FILE"
+	check_unit
+	if [ -f "$ENV_FILE" ]; then read_config; else new_config; fi
+	resolve_binary
+	check_owned_files "$WORK_DIR/$BINARY" "$KEY_FILE" "$WORK_DIR/server.pub"
+	check_config
+	prepare_listener
+	check_runtime
+	check_port
+	TEMP_DIR="$(mktemp -d "$WORK_DIR/.slowdns-install.XXXXXX")"
+	trap 'rm -rf -- "$TEMP_DIR"' EXIT
+	trap 'exit 1' HUP INT TERM
+	chmod 0755 "$WORK_DIR/$BINARY"
+	write_files
+	systemctl enable "$SERVICE"
+	systemctl restart "$SERVICE"
+	verify_listener
+	printf 'SlowDNS is running: %s\nConfiguration: %s\nPublic key: %s/server.pub\n' "$UDP_ADDR" "$ENV_FILE" "$WORK_DIR"
+	printf '%s\n' 'Check your firewall and DNS delegation, then try connecting from HTTP Custom.'
 }
 
 uninstall_service() {
