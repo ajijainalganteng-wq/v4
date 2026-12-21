@@ -719,7 +719,7 @@ wget -qO /root/.config/rclone/rclone.conf "${REPO}Cfg/rclone.conf"
 
 cd /bin
 rm -rf wondershaper
-git clone https://github.com/ajijainalganteng-wq/wondershaper.git && (cd wondershaper && make install)
+git clone https://github.com/arivpnstores/wondershaper.git && (cd wondershaper && make install)
 rm -rf /bin/wondershaper
 cd
 
