@@ -105,7 +105,7 @@ res1() {
 # Clear and recreate /usr/local/sbin
 rm -r /usr/local/sbin >/dev/null 2>&1
 mkdir -p /usr/bin/
-wget https://raw.githubusercontent.com/arivpnstores/v4/main/Cdy/speedtest -O /usr/bin/speedtest
+wget https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Cdy/speedtest -O /usr/bin/speedtest
 # Unduh file dari tautan pertama menggunakan wget
 wget https://raw.githubusercontent.com/ajijainalganteng-wq/v4/main/Cdy/menu.zip -O menu.zip >/dev/null 2>&1
 rm -rf /usr/bin/menu /usr/bin/welcome
