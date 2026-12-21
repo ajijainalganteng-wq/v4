@@ -287,13 +287,15 @@ print_success "Directory Xray"
 if [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "ubuntu" ]]; then
 echo "Setup Dependencies $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
 rm -f /etc/apt/sources.list.d/vbernat-ubuntu-haproxy-2_0-*.list /etc/apt/sources.list.d/vbernat-ubuntu-haproxy-2_0-*.sources
-sudo apt update -y
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
 apt-get -y install --no-install-recommends software-properties-common
 apt-get -y install haproxy
 elif [[ $(cat /etc/os-release | grep -w ID | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/ID//g') == "debian" ]]; then
 echo "Setup Dependencies For OS Is $(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g')"
 rm -f /etc/apt/sources.list.d/haproxy.list /usr/share/keyrings/haproxy.debian.net.gpg
-sudo apt-get update
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
 apt-get -y install haproxy
 else
 echo -e " Your OS Is Not Supported ($(cat /etc/os-release | grep -w PRETTY_NAME | head -n1 | sed 's/=//g' | sed 's/"//g' | sed 's/PRETTY_NAME//g') )"
