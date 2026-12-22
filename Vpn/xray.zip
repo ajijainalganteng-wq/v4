@@ -652,11 +652,10 @@ print_success "SSHD"
 clear
 function ins_dropbear(){
 clear
-apt-get -y install dropbear
-wget -qO /etc/default/dropbear "${REPO}Cfg/dropbear"
-grep -qx "/bin/false" /etc/shells || echo "/bin/false" >> /etc/shells
-grep -qx "/usr/sbin/nologin" /etc/shells || echo "/usr/sbin/nologin" >> /etc/shells
-[ -s /etc/banner.txt ] || wget -qO /etc/banner.txt "${REPO}banner.txt"
+apt -y install dropbear
+wget -O /etc/default/dropbear "${REPO}Cfg/dropbear"
+echo "/bin/false" >> /etc/shells
+echo "/usr/sbin/nologin" >> /etc/shells
 cat > /etc/default/dropbear <<'EOF'
 NO_START=0
 DROPBEAR_PORT=143
@@ -665,19 +664,14 @@ DROPBEAR_BANNER="/etc/banner.txt"
 DROPBEAR_RECEIVE_WINDOW=65536
 EOF
 chmod 644 /etc/default/dropbear
-# Pastikan host key ada (DSS sudah dihapus dari Dropbear modern, ed25519 dipakai)
-mkdir -p /etc/dropbear
-[ -f /etc/dropbear/dropbear_rsa_host_key ]     || dropbearkey -t rsa -s 3072 -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
-[ -f /etc/dropbear/dropbear_ecdsa_host_key ]   || dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key >/dev/null 2>&1
-[ -f /etc/dropbear/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
 echo "[Dropbear] Membuat systemd service..."
 cat > /etc/systemd/system/dropbear.service <<'EOF'
 [Unit]
-Description=Dropbear SSH Server
+Description=Dropbear SSH Server 2019.78
 After=network.target
 [Service]
 Type=simple
-ExecStart=/usr/sbin/dropbear -F -E -p 143 -p 109 -W 65536 -I 60 -b /etc/banner.txt -r /etc/dropbear/dropbear_rsa_host_key -r /etc/dropbear/dropbear_ecdsa_host_key -r /etc/dropbear/dropbear_ed25519_host_key
+ExecStart=/usr/sbin/dropbear -F -E -p 109 -W 65536 -I 60 -b /etc/banner.txt -r /etc/dropbear/dropbear_rsa_host_key -r /etc/dropbear/dropbear_ecdsa_host_key -r /etc/dropbear/dropbear_dss_host_key
 Restart=on-failure
 RestartSec=3
 [Install]
