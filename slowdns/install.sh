@@ -1,22 +1,35 @@
 #!/usr/bin/env bash
+# Installer SlowDNS untuk VPS Ubuntu/Debian amd64.
+# Cara pakai (harus dari file, bukan pipe):
+#   sudo bash slowdns-installer.sh             -> menu
+#   sudo bash slowdns-installer.sh install
+#   sudo bash slowdns-installer.sh uninstall
 set -Eeuo pipefail
 
-WORK_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-SCRIPT_FILE="$WORK_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+SRC="${BASH_SOURCE[0]:-}"
+if [[ -z "$SRC" || ! -f "$SRC" ]]; then
+    echo "[ERROR] Jalankan installer dari file, jangan lewat pipe (curl | bash)." >&2
+    exit 1
+fi
+WORK_DIR="$(CDPATH='' cd -- "$(dirname -- "$SRC")" && pwd -P)"
+SCRIPT_FILE="$WORK_DIR/$(basename -- "$SRC")"
 
 SLOWDNS_DIR="/etc/slowdns"
 SYSTEMD_DIR="/etc/systemd/system"
 SERVICE="slowdns.service"
 ENV_FILE="$SLOWDNS_DIR/slowdns.env"
+HELPER_FILE="$SLOWDNS_DIR/slowdns-net.sh"
+BINARY="$SLOWDNS_DIR/slowdns-amd64"
 
 GO_VERSION="1.24.4"
 DNSTT_VERSION="v1.20260501.0"
 
-BINARY="$SLOWDNS_DIR/slowdns-amd64"
+UDP_PORT=""
 UDP_ADDR=""
+LISTEN_HOST=""
 DOMAIN=""
 UPSTREAM="127.0.0.1:22"
-DIRECT_BINDINGS=""
+BINDINGS=()
 TEMP_DIR=""
 
 fail() {
@@ -36,13 +49,8 @@ check_root() {
     [[ $EUID -eq 0 ]] || fail "Jalankan sebagai root."
     command -v apt-get >/dev/null || fail "Ubuntu/Debian diperlukan."
     command -v systemctl >/dev/null || fail "systemd tidak ditemukan."
-    command -v ss >/dev/null || fail "iproute2 belum tersedia."
-
     [[ "$(dpkg --print-architecture)" == "amd64" ]] ||
         fail "Binary slowdns-amd64 membutuhkan VPS amd64."
-
-    [[ "$SCRIPT_FILE" != *[[:space:]]* ]] ||
-        fail "Folder installer tidak boleh mengandung spasi."
 }
 
 ask() {
@@ -57,18 +65,33 @@ install_dependencies() {
     export DEBIAN_FRONTEND=noninteractive
 
     apt-get update -y
-
     apt-get install -y \
         ca-certificates \
         curl \
-        wget \
+        git \
         tar \
         iproute2 \
-        iptables \
-        iptables-persistent \
-        netfilter-persistent
+        iptables
+
+    local cmd
+    for cmd in ip ss iptables; do
+        command -v "$cmd" >/dev/null || fail "$cmd tidak tersedia setelah instalasi."
+    done
 
     ok "Dependensi terpasang."
+}
+
+go_env() {
+    export GOROOT=/usr/local/go
+    export GOPATH=/root/go
+    export GOTOOLCHAIN=local
+    export PATH="/usr/local/go/bin:/root/go/bin:/usr/local/bin:$PATH"
+}
+
+go_ok() {
+    local out
+    out="$(/usr/local/go/bin/go version 2>/dev/null || true)"
+    [[ "$out" == *" go${GO_VERSION} "* ]]
 }
 
 install_go() {
@@ -76,8 +99,7 @@ install_go() {
 
     local archive="/tmp/go${GO_VERSION}.linux-amd64.tar.gz"
 
-    if [[ -x /usr/local/go/bin/go ]] &&
-       /usr/local/go/bin/go version | grep -q "go${GO_VERSION}"; then
+    if go_ok; then
         ok "Go ${GO_VERSION} sudah tersedia."
     else
         curl -fL --retry 3 \
@@ -95,25 +117,15 @@ export GOPATH=/root/go
 export PATH=/usr/local/go/bin:/root/go/bin:/usr/local/bin:$PATH
 EOF
 
-    export GOROOT=/usr/local/go
-    export GOPATH=/root/go
-    export PATH="/usr/local/go/bin:/root/go/bin:/usr/local/bin:$PATH"
-    export GOTOOLCHAIN=local
-
-    go version | grep -q "go${GO_VERSION}" ||
-        fail "Verifikasi Go gagal."
-
-    ok "$(go version)"
+    go_env
+    go_ok || fail "Verifikasi Go gagal."
+    ok "$(/usr/local/go/bin/go version)"
 }
 
 install_dnstt() {
-    log "Membangun DNSTT resmi..."
+    log "Membangun DNSTT resmi ${DNSTT_VERSION}..."
 
-    export GOROOT=/usr/local/go
-    export GOPATH=/root/go
-    export PATH="/usr/local/go/bin:/root/go/bin:/usr/local/bin:$PATH"
-    export GOTOOLCHAIN=local
-
+    go_env
     mkdir -p "$SLOWDNS_DIR" /usr/local/bin
 
     GOBIN=/usr/local/bin go install \
@@ -122,17 +134,11 @@ install_dnstt() {
     GOBIN=/usr/local/bin go install \
         "www.bamsoftware.com/git/dnstt.git/dnstt-client@${DNSTT_VERSION}"
 
-    [[ -x /usr/local/bin/dnstt-server ]] ||
-        fail "dnstt-server gagal dibangun."
+    [[ -x /usr/local/bin/dnstt-server ]] || fail "dnstt-server gagal dibangun."
+    [[ -x /usr/local/bin/dnstt-client ]] || fail "dnstt-client gagal dibangun."
 
-    [[ -x /usr/local/bin/dnstt-client ]] ||
-        fail "dnstt-client gagal dibangun."
-
-    install -m 755 /usr/local/bin/dnstt-server \
-        "$SLOWDNS_DIR/dnstt-server"
-
-    install -m 755 /usr/local/bin/dnstt-client \
-        "$SLOWDNS_DIR/dnstt-client"
+    install -m 755 /usr/local/bin/dnstt-server "$SLOWDNS_DIR/dnstt-server"
+    install -m 755 /usr/local/bin/dnstt-client "$SLOWDNS_DIR/dnstt-client"
 
     local private="$SLOWDNS_DIR/dnstt-server.key"
     local public="$SLOWDNS_DIR/dnstt-server.pub"
@@ -163,10 +169,10 @@ install_dnstt() {
 }
 
 resolve_binary() {
-    local source="$WORK_DIR/slowdns-amd64"
+    local src="$WORK_DIR/slowdns-amd64"
 
-    if [[ -f "$source" ]]; then
-        install -m 755 "$source" "$BINARY"
+    if [[ -f "$src" ]]; then
+        install -m 755 "$src" "$BINARY"
     elif [[ ! -x "$BINARY" ]]; then
         fail "Letakkan slowdns-amd64 di folder installer."
     fi
@@ -176,186 +182,205 @@ resolve_binary() {
     ok "Binary SlowDNS utama tersedia."
 }
 
+install_helper() {
+    # Service memanggil salinan installer ini untuk memasang/melepas NOTRACK,
+    # supaya service tetap jalan walaupun folder installer dipindah atau dihapus.
+    if [[ "$SCRIPT_FILE" != "$HELPER_FILE" ]]; then
+        install -m 755 "$SCRIPT_FILE" "$HELPER_FILE"
+    fi
+    ok "Helper jaringan: $HELPER_FILE"
+}
+
 configure_input() {
     local address port upstream_port
 
-    ask "Listener IP (auto = IPv4 dan IPv6)" "auto" address
+    ask "Listener IP (auto = semua IPv4 & IPv6)" "auto" address
     ask "UDP port" "53" port
     ask "SlowDNS domain" "" DOMAIN
     ask "SSH/upstream destination" "$UPSTREAM" UPSTREAM
 
-    [[ "$port" =~ ^[0-9]{1,5}$ ]] ||
-        fail "Port UDP tidak valid."
-
-    (( 10#$port >= 1 && 10#$port <= 65535 )) ||
-        fail "Port harus 1-65535."
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] || fail "Port UDP tidak valid."
+    (( 10#$port >= 1 && 10#$port <= 65535 )) || fail "Port harus 1-65535."
+    UDP_PORT="$((10#$port))"
 
     [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?$ ]] ||
         fail "Domain tidak valid."
 
-    if [[ "$UPSTREAM" =~ ^\[[A-Fa-f0-9:.]+\]:[0-9]{1,5}$ ]]; then
-        upstream_port="${UPSTREAM##*:}"
-        upstream_port="${upstream_port%]}"
-    elif [[ "$UPSTREAM" =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]; then
-        upstream_port="${UPSTREAM##*:}"
+    if [[ "$UPSTREAM" =~ ^\[[A-Fa-f0-9:.]+\]:([0-9]{1,5})$ ]] ||
+       [[ "$UPSTREAM" =~ ^[A-Za-z0-9.-]+:([0-9]{1,5})$ ]]; then
+        upstream_port="${BASH_REMATCH[1]}"
     else
-        fail "Format upstream tidak valid."
+        fail "Format upstream tidak valid (contoh: 127.0.0.1:22 atau [::1]:22)."
     fi
 
     (( 10#$upstream_port >= 1 && 10#$upstream_port <= 65535 )) ||
         fail "Port upstream harus 1-65535."
 
-    if [[ "$address" == "auto" ]]; then
-        UDP_ADDR=":$port"
+    if [[ "$address" == "auto" || "$address" == "0.0.0.0" || "$address" == "::" ]]; then
+        LISTEN_HOST=""
+        UDP_ADDR=":$UDP_PORT"
     elif [[ "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        UDP_ADDR="$address:$port"
-    elif [[ "$address" =~ ^[A-Fa-f0-9:]+$ && "$address" == *:* ]]; then
-        UDP_ADDR="[$address]:$port"
+        LISTEN_HOST="$address"
+        UDP_ADDR="$address:$UDP_PORT"
+    elif [[ "$address" == *:* && "$address" =~ ^[A-Fa-f0-9:]+$ ]]; then
+        LISTEN_HOST="$address"
+        UDP_ADDR="[$address]:$UDP_PORT"
     else
         fail "Listener IP tidak valid."
     fi
 }
 
-address_bindings() {
-    local host="$1"
-    local family
-
-    for family in 4 6; do
-        ip -o "-$family" addr show scope global |
-        awk -v host="$host" '
-            {
-                split($4,a,"/")
-                if(host=="" || a[1]==host)
-                    print a[1] "," $2
-            }
-        '
-    done
-}
-
-prepare_bindings() {
-    local host="${UDP_ADDR%:*}"
-    host="${host#[}"
-    host="${host%]}"
-
-    [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host=""
-
-    DIRECT_BINDINGS="$(address_bindings "$host" | sort -u | tr '\n' ' ')"
-
-    [[ -n "${DIRECT_BINDINGS// /}" ]] ||
-        fail "IP VPS tidak ditemukan atau bukan IP global."
-
-    [[ "${UDP_ADDR##*:}" == "53" ]] ||
-        fail "Konfigurasi NOTRACK membutuhkan UDP 53."
-
-    local binding
-    for binding in $DIRECT_BINDINGS; do
-        check_binding "$binding"
-    done
-}
-
 check_binding() {
-    [[ "$1" =~ ^[A-Fa-f0-9:.]+,[A-Za-z0-9_][A-Za-z0-9_.:-]*$ ]] ||
-        fail "Binding IP/interface tidak valid: $1"
+    local binding="$1"
+    local addr="${1%%,*}"
 
-    case "${1%%,*}" in
+    [[ "$binding" =~ ^[A-Fa-f0-9:.]+,[A-Za-z0-9_][A-Za-z0-9_.:-]*$ ]] ||
+        fail "Binding IP/interface tidak valid: $binding"
+
+    case "$addr" in
         0.*|127.*|::|::1)
-            fail "NOTRACK tidak boleh menggunakan loopback."
+            fail "NOTRACK tidak boleh memakai loopback/unspecified: $addr"
             ;;
     esac
 }
 
-network_rules() {
-    local action="$1"
-    local binding="$2"
-    local address="${binding%%,*}"
-    local interface="${binding#*,}"
-    local tool="iptables"
+collect_bindings() {
+    local host="${LISTEN_HOST,,}"
+    local family line
 
-    [[ "$address" != *:* ]] || tool="ip6tables"
+    BINDINGS=()
 
-    command -v "$tool" >/dev/null ||
-        fail "$tool tidak ditemukan."
+    for family in 4 6; do
+        while IFS= read -r line; do
+            if [[ -n "$line" ]]; then
+                BINDINGS+=("$line")
+            fi
+        done < <(
+            ip -o "-$family" addr show scope global |
+                awk -v host="$host" '
+                    {
+                        split($4, a, "/")
+                        if (host == "" || tolower(a[1]) == host) print a[1] "," $2
+                    }
+                '
+        )
+    done
 
-    if "$tool" -w 5 -t raw -C PREROUTING \
-        -i "$interface" -d "$address" -p udp --dport 53 \
-        -m comment --comment slowdns-direct -j CT --notrack \
-        2>/dev/null; then
-
-        if [[ "$action" == "stop" ]]; then
-            "$tool" -w 5 -t raw -D PREROUTING \
-                -i "$interface" -d "$address" -p udp --dport 53 \
-                -m comment --comment slowdns-direct -j CT --notrack
-        fi
-    elif [[ "$action" == "start" ]]; then
-        "$tool" -w 5 -t raw -I PREROUTING 1 \
-            -i "$interface" -d "$address" -p udp --dport 53 \
-            -m comment --comment slowdns-direct -j CT --notrack
-    fi
-
-    if "$tool" -w 5 -t raw -C OUTPUT \
-        -s "$address" -p udp --sport 53 \
-        -m comment --comment slowdns-direct -j CT --notrack \
-        2>/dev/null; then
-
-        if [[ "$action" == "stop" ]]; then
-            "$tool" -w 5 -t raw -D OUTPUT \
-                -s "$address" -p udp --sport 53 \
-                -m comment --comment slowdns-direct -j CT --notrack
-        fi
-    elif [[ "$action" == "start" ]]; then
-        "$tool" -w 5 -t raw -I OUTPUT 1 \
-            -s "$address" -p udp --sport 53 \
-            -m comment --comment slowdns-direct -j CT --notrack
-    fi
-}
-
-network_hook() {
-    local action="$1"
-    shift
+    (( ${#BINDINGS[@]} > 0 )) ||
+        fail "IP listener tidak ditemukan di VPS (harus IP global yang terpasang di interface)."
 
     local binding
+    for binding in "${BINDINGS[@]}"; do
+        check_binding "$binding"
+    done
 
-    [[ "$action" == "start" || "$action" == "stop" ]] ||
-        fail "Aksi network tidak valid."
+    ok "Binding NOTRACK: ${BINDINGS[*]}"
+}
 
-    [[ "$#" -gt 0 ]] ||
-        fail "Binding network tidak diberikan."
+# $1 = start|stop, $2 = iptables|ip6tables, $3 = PREROUTING|OUTPUT, $4... = spesifikasi aturan
+notrack_rule() {
+    local action="$1" tool="$2" chain="$3"
+    shift 3
+
+    local -a spec=("$@")
+    local -a rule=(-m comment --comment slowdns-direct -j CT --notrack)
+
+    if "$tool" -w 5 -t raw -C "$chain" "${spec[@]}" "${rule[@]}" 2>/dev/null; then
+        if [[ "$action" == "stop" ]]; then
+            "$tool" -w 5 -t raw -D "$chain" "${spec[@]}" "${rule[@]}" || return 1
+        fi
+    elif [[ "$action" == "start" ]]; then
+        "$tool" -w 5 -t raw -I "$chain" 1 "${spec[@]}" "${rule[@]}" || return 1
+    fi
+
+    return 0
+}
+
+# $1 = start|stop, $2 = port, $3 = binding (ip,interface)
+network_rules() {
+    local action="$1" port="$2" binding="$3"
+    local addr="${binding%%,*}"
+    local iface="${binding#*,}"
+    local tool="iptables"
+
+    [[ "$addr" != *:* ]] || tool="ip6tables"
+    command -v "$tool" >/dev/null || fail "$tool tidak ditemukan."
+
+    notrack_rule "$action" "$tool" PREROUTING -i "$iface" -d "$addr" -p udp --dport "$port" || return 1
+    notrack_rule "$action" "$tool" OUTPUT -s "$addr" -p udp --sport "$port" || return 1
+}
+
+# $1 = start|stop, $2 = port, $3... = binding
+network_hook() {
+    local action="$1" port="$2" binding
+    shift 2
+
+    case "$action" in
+        start|stop) ;;
+        *) fail "Aksi network tidak valid." ;;
+    esac
+
+    [[ "$port" =~ ^[0-9]+$ ]] || fail "Port NOTRACK tidak valid."
+    (( $# > 0 )) || fail "Binding network tidak diberikan."
 
     for binding in "$@"; do
         check_binding "$binding"
     done
 
     if [[ "$action" == "start" ]]; then
-        local completed=()
+        local -a applied=()
+        local old
 
         for binding in "$@"; do
-            if network_rules start "$binding"; then
-                completed+=("$binding")
+            if network_rules start "$port" "$binding"; then
+                applied+=("$binding")
             else
-                local old_binding
-                for old_binding in "${completed[@]}"; do
-                    network_rules stop "$old_binding" || true
+                for old in "${applied[@]}"; do
+                    network_rules stop "$port" "$old" || true
                 done
-                fail "Pemasangan aturan NOTRACK gagal."
+                fail "Pemasangan aturan NOTRACK gagal untuk $binding."
             fi
         done
     else
         for binding in "$@"; do
-            network_rules stop "$binding" || true
+            network_rules stop "$port" "$binding" || true
         done
     fi
 }
 
-write_config() {
-    cat > "$TEMP_DIR/environment" <<EOF
-SLOWDNS_UDP_ADDR="$UDP_ADDR"
-SLOWDNS_DOMAIN="$DOMAIN"
-SLOWDNS_UPSTREAM_ADDR="$UPSTREAM"
-SLOWDNS_PRIVKEY_FILE="$SLOWDNS_DIR/server.key"
-SLOWDNS_DIRECT_BINDINGS="$DIRECT_BINDINGS"
-EOF
+stop_old_service() {
+    systemctl stop "$SERVICE" 2>/dev/null || true
+}
 
-    install -m 600 "$TEMP_DIR/environment" "$ENV_FILE"
+free_udp_port() {
+    local holders
+
+    holders="$(ss -H -lunp "sport = :$UDP_PORT" 2>/dev/null || true)"
+
+    if [[ -z "$holders" ]]; then
+        ok "Port UDP $UDP_PORT kosong."
+        return 0
+    fi
+
+    # Ubuntu biasanya memakai systemd-resolved di 127.0.0.53:53 dan itu
+    # menghalangi bind ke 0.0.0.0:53 / [::]:53.
+    if [[ "$UDP_PORT" == "53" ]] && grep -Fq "systemd-resolve" <<< "$holders"; then
+        log "Port 53 dipakai stub systemd-resolved, menonaktifkan stub listener..."
+
+        mkdir -p /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/slowdns.conf
+
+        systemctl restart systemd-resolved
+        ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+        sleep 1
+
+        holders="$(ss -H -lunp "sport = :$UDP_PORT" 2>/dev/null || true)"
+    fi
+
+    [[ -z "$holders" ]] ||
+        fail "Port UDP $UDP_PORT sudah dipakai proses lain:"$'\n'"$holders"
+
+    ok "Port UDP $UDP_PORT siap dipakai."
 }
 
 generate_main_key() {
@@ -372,13 +397,14 @@ generate_main_key() {
     [[ ! -e "$private" && ! -e "$public" ]] ||
         fail "Pasangan key utama tidak lengkap. Tidak mengganti key otomatis."
 
+    log "Membuat key utama..."
+
     "$BINARY" -gen-key \
         -privkey-file "$TEMP_DIR/server.key" \
         -pubkey-file "$TEMP_DIR/server.pub" ||
         fail "Binary utama gagal membuat key."
 
-    [[ -s "$TEMP_DIR/server.key" &&
-       -s "$TEMP_DIR/server.pub" ]] ||
+    [[ -s "$TEMP_DIR/server.key" && -s "$TEMP_DIR/server.pub" ]] ||
         fail "Key utama tidak lengkap."
 
     install -m 600 "$TEMP_DIR/server.key" "$private"
@@ -387,8 +413,24 @@ generate_main_key() {
     ok "Key utama berhasil dibuat."
 }
 
+write_config() {
+    local tmp="$TEMP_DIR/environment"
+
+    {
+        printf 'SLOWDNS_UDP_ADDR="%s"\n' "$UDP_ADDR"
+        printf 'SLOWDNS_UDP_PORT="%s"\n' "$UDP_PORT"
+        printf 'SLOWDNS_DOMAIN="%s"\n' "$DOMAIN"
+        printf 'SLOWDNS_UPSTREAM_ADDR="%s"\n' "$UPSTREAM"
+        printf 'SLOWDNS_PRIVKEY_FILE="%s"\n' "$SLOWDNS_DIR/server.key"
+        printf 'SLOWDNS_DIRECT_BINDINGS="%s"\n' "${BINDINGS[*]}"
+    } > "$tmp"
+
+    install -m 600 "$tmp" "$ENV_FILE"
+}
+
 write_service() {
     local unit="$SYSTEMD_DIR/$SERVICE"
+    local binding
 
     {
         cat <<EOF
@@ -403,11 +445,9 @@ WorkingDirectory=$SLOWDNS_DIR
 EnvironmentFile=$ENV_FILE
 EOF
 
-        local binding
-
-        for binding in $DIRECT_BINDINGS; do
-            printf 'ExecStartPre=+/bin/bash "%s" __network start "%s"\n' \
-                "$SCRIPT_FILE" "$binding"
+        for binding in "${BINDINGS[@]}"; do
+            printf 'ExecStartPre=+/bin/bash "%s" __network start "%s" "%s"\n' \
+                "$HELPER_FILE" "$UDP_PORT" "$binding"
         done
 
         cat <<EOF
@@ -419,9 +459,9 @@ NoNewPrivileges=true
 
 EOF
 
-        for binding in $DIRECT_BINDINGS; do
-            printf 'ExecStopPost=+/bin/bash "%s" __network stop "%s"\n' \
-                "$SCRIPT_FILE" "$binding"
+        for binding in "${BINDINGS[@]}"; do
+            printf 'ExecStopPost=+/bin/bash "%s" __network stop "%s" "%s"\n' \
+                "$HELPER_FILE" "$UDP_PORT" "$binding"
         done
 
         cat <<EOF
@@ -430,31 +470,26 @@ WantedBy=multi-user.target
 EOF
     } > "$TEMP_DIR/$SERVICE"
 
-    install -m 644 "$TEMP_DIR/$SERVICE" "$SYSTEMD_DIR/$SERVICE"
+    install -m 644 "$TEMP_DIR/$SERVICE" "$unit"
 
-    systemd-analyze verify "$SYSTEMD_DIR/$SERVICE" ||
-        fail "Validasi systemd gagal."
+    systemd-analyze verify "$unit" || fail "Validasi systemd gagal."
 
     systemctl daemon-reload
 }
 
 verify_listener() {
-    local port="${UDP_ADDR##*:}"
-    local pid=""
-    local output=""
-    local attempt
+    local pid="" output=""
 
-    log "Memeriksa UDP listener pada port ${port}..."
+    log "Memeriksa UDP listener pada port ${UDP_PORT}..."
 
-    for attempt in {1..10}; do
+    for _ in {1..10}; do
         pid="$(systemctl show -p MainPID --value "$SERVICE")"
-        output="$(ss -H -lunp "sport = :$port" 2>/dev/null || true)"
+        output="$(ss -H -lunp "sport = :$UDP_PORT" 2>/dev/null || true)"
 
         if [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
-           grep -Fq "slowdns-amd64" <<< "$output" &&
            grep -Fq "pid=$pid," <<< "$output"; then
 
-            ok "UDP listener aktif pada port $port (PID $pid)."
+            ok "UDP listener aktif pada port $UDP_PORT (PID $pid)."
             return 0
         fi
 
@@ -469,59 +504,21 @@ verify_listener() {
     echo "===== LOG SERVICE ====="
     journalctl -u "$SERVICE" -n 40 --no-pager || true
 
-    fail "UDP listener SlowDNS tidak terdeteksi pada port $port."
+    fail "UDP listener SlowDNS tidak terdeteksi pada port $UDP_PORT."
 }
 
-install_service() {
-    mkdir -p "$SLOWDNS_DIR"
-
-    TEMP_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TEMP_DIR"' EXIT
-
-    install_dependencies
-    install_go
-    resolve_binary
-
-    configure_input
-    prepare_bindings
-
-    log "Membuat key utama..."
-    generate_main_key
-
-    install_dnstt
-
-    # Hentikan service lama sebelum mengganti konfigurasi.
-    systemctl stop "$SERVICE" 2>/dev/null || true
-
-    write_config
-    write_service
-
-    log "Mengaktifkan service..."
-
-    systemctl enable "$SERVICE"
-    systemctl restart "$SERVICE"
-
-    systemctl is-active --quiet "$SERVICE" ||
-        {
-            systemctl status "$SERVICE" --no-pager -l || true
-            journalctl -u "$SERVICE" -n 40 --no-pager || true
-            fail "SlowDNS gagal aktif."
-        }
-
-    verify_listener
-
-    ok "SlowDNS berhasil diaktifkan."
-
+print_summary() {
     echo
     echo "========== SLOWDNS SELESAI =========="
     echo "Binary       : $BINARY"
     echo "Domain       : $DOMAIN"
     echo "Listener     : $UDP_ADDR"
     echo "Upstream     : $UPSTREAM"
-    echo "Go           : $(go version)"
+    echo "Go           : $(/usr/local/go/bin/go version)"
     echo "DNSTT        : $DNSTT_VERSION"
     echo "Private key  : $SLOWDNS_DIR/server.key"
     echo "Public key   : $SLOWDNS_DIR/server.pub"
+    echo "Pubkey       : $(cat "$SLOWDNS_DIR/server.pub")"
     echo "DNSTT key    : $SLOWDNS_DIR/dnstt-server.key"
     echo "DNSTT pubkey : $SLOWDNS_DIR/dnstt-server.pub"
     echo "Service      : $SERVICE"
@@ -531,41 +528,79 @@ install_service() {
     echo "Log    : journalctl -u slowdns -f"
 }
 
+install_service() {
+    mkdir -p "$SLOWDNS_DIR"
+
+    TEMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+
+    install_dependencies
+    configure_input
+    collect_bindings
+    install_go
+    resolve_binary
+    install_helper
+
+    stop_old_service
+    free_udp_port
+    generate_main_key
+    install_dnstt
+
+    write_config
+    write_service
+
+    log "Mengaktifkan service..."
+
+    systemctl enable "$SERVICE" >/dev/null
+    systemctl restart "$SERVICE" || true
+
+    if ! systemctl is-active --quiet "$SERVICE"; then
+        systemctl status "$SERVICE" --no-pager -l || true
+        journalctl -u "$SERVICE" -n 40 --no-pager || true
+        fail "SlowDNS gagal aktif."
+    fi
+
+    verify_listener
+    print_summary
+}
+
+read_env() {
+    grep -E "^$1=" "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '"'
+}
+
 uninstall_service() {
     log "Menghapus service SlowDNS..."
 
     systemctl disable --now "$SERVICE" 2>/dev/null || true
 
-    # Bersihkan aturan NOTRACK berdasarkan konfigurasi installer.
+    # Bersihkan aturan NOTRACK sesuai konfigurasi yang tersimpan.
     if [[ -s "$ENV_FILE" ]]; then
-        local saved_bindings=""
-        local -a bindings=()
+        local port raw
+        local -a saved=()
 
-        saved_bindings="$(
-            sed -n 's/^SLOWDNS_DIRECT_BINDINGS="\(.*\)"$/\1/p' "$ENV_FILE"
-        )"
+        port="$(read_env SLOWDNS_UDP_PORT || true)"
+        raw="$(read_env SLOWDNS_DIRECT_BINDINGS || true)"
+        read -r -a saved <<< "$raw" || true
 
-        if [[ -n "$saved_bindings" ]]; then
-            read -r -a bindings <<< "$saved_bindings"
-            network_hook stop "${bindings[@]}" || true
+        if [[ -n "$port" ]] && (( ${#saved[@]} > 0 )); then
+            network_hook stop "$port" "${saved[@]}" || true
         fi
     fi
 
-    rm -f "$SYSTEMD_DIR/$SERVICE"
+    rm -f "$SYSTEMD_DIR/$SERVICE" "$HELPER_FILE"
 
     systemctl daemon-reload
     systemctl reset-failed "$SERVICE" 2>/dev/null || true
 
     ok "Service dan aturan NOTRACK milik SlowDNS dihapus."
-    echo "Binary, Go, konfigurasi dan key tetap dipertahankan."
+    echo "Binary, Go, konfigurasi, key, dan pengaturan systemd-resolved tetap dipertahankan."
 }
 
 main() {
+    # Dipanggil oleh service: __network start|stop <port> <binding>...
     if [[ "${1:-}" == "__network" ]]; then
-        local action="${2:-}"
-        [[ "$#" -ge 2 ]] || exit 1
-        shift 2
-        network_hook "$action" "$@"
+        [[ $# -ge 4 ]] || exit 1
+        network_hook "$2" "$3" "${@:4}"
         return
     fi
 
@@ -594,6 +629,4 @@ main() {
     esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    main "$@"
-fi
+main "$@"
